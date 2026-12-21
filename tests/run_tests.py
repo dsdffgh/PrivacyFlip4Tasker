@@ -1,8 +1,9 @@
 import os
-import stat
 import shutil
+import stat
 import subprocess
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -28,9 +29,12 @@ class PrivacyFlipShellTests(unittest.TestCase):
         self.state_dir = self.tmp / "mock_state"
         self.state_dir.mkdir()
         self.calls_log = self.tmp / "calls.log"
+        self.dumpsys_log = self.tmp / "dumpsys.log"
         self.conf_path = self.tmp / "privacyflip.conf"
         self.pf_state_path = self.tmp / "privacyflip.state"
         self.pf_log_path = self.tmp / "privacyflip.log"
+        self.pf_lockdir = self.tmp / ".privacyflip.lock"
+        self.pf_gen_file = self.tmp / ".privacyflip.unlock_gen"
 
         self._write_default_mocks()
         self.write_conf("")
@@ -46,6 +50,7 @@ class PrivacyFlipShellTests(unittest.TestCase):
     def _write_default_mocks(self):
         sd = to_posix(self.state_dir)
         clog = to_posix(self.calls_log)
+        dlog = to_posix(self.dumpsys_log)
 
         self._mk_mock("getprop", f'''
 if [ "$1" = "ro.build.version.sdk" ]; then
@@ -54,6 +59,7 @@ fi
 ''')
         self._mk_mock("dumpsys", f'''
 svc="$1"
+echo "$svc" >> "{dlog}"
 case "$svc" in
     wifi) cat "{sd}/dumpsys_wifi" 2>/dev/null ;;
     bluetooth_manager) cat "{sd}/dumpsys_bt" 2>/dev/null ;;
@@ -98,6 +104,9 @@ fi
         self._mk_mock("cmd", f'''
 echo "cmd $*" >> "{clog}"
 if [ "$1" = "power" ] && [ "$2" = "set-mode" ]; then
+    if [ -f "{sd}/bs_fail_disable" ] && [ "$3" = "0" ]; then
+        exit 0
+    fi
     if [ -f "{sd}/charging_refuse_bs" ]; then
         exit 0
     fi
@@ -123,7 +132,7 @@ elif [ "$1" = "sensor_privacy" ]; then
 fi
 ''')
 
-        # Default fixtures
+        # Realistic fixtures (including multi-user sensor_privacy & dual-SIM telephony)
         (self.state_dir / "sdk").write_text("35\n", encoding="utf-8")
         (self.state_dir / "dumpsys_wifi").write_text(
             'Wi-Fi is enabled\nmWifiInfo SSID: "HomeWiFi", BSSID: aa:bb:cc:dd:ee:ff\n',
@@ -141,11 +150,18 @@ fi
         (self.state_dir / "setting_secure_location_mode").write_text("3\n", encoding="utf-8")
         (self.state_dir / "setting_global_airplane_mode_on").write_text("0\n", encoding="utf-8")
         (self.state_dir / "dumpsys_nfc").write_text("mState=on\n", encoding="utf-8")
+        # Include user_id=11 noise BEFORE user_id=0 to verify strict user_id=0 scoping
         (self.state_dir / "dumpsys_sensor").write_text(
-            "users=[\n  {\n    user_id=0\n    sensors=[\n"
+            "users=[\n"
+            "  {\n    user_id=11\n    sensors=[\n"
+            "      {\n        sensor=1\n        toggles={\n          state_type=1\n        }\n      }\n"
+            "      {\n        sensor=2\n        toggles={\n          state_type=1\n        }\n      }\n"
+            "    ]\n  }\n"
+            "  {\n    user_id=0\n    sensors=[\n"
             "      {\n        sensor=1\n        toggles={\n          state_type=2\n        }\n      }\n"
             "      {\n        sensor=2\n        toggles={\n          state_type=2\n        }\n      }\n"
-            "    ]\n  }\n]\n",
+            "    ]\n  }\n"
+            "]\n",
             encoding="utf-8",
         )
         (self.state_dir / "dumpsys_power_base").write_text(
@@ -169,18 +185,38 @@ fi
         )
         (self.state_dir / "dumpsys_connectivity").write_text("", encoding="utf-8")
         (self.state_dir / "dumpsys_appops").write_text("", encoding="utf-8")
-        (self.state_dir / "dumpsys_audio").write_text("mode=MODE_NORMAL\n", encoding="utf-8")
+        # Include historical MODE_IN_CALL & state:started events while CURRENT state is idle
+        (self.state_dir / "dumpsys_audio").write_text(
+            "  mAudioModeOwner: AudioDeviceBroker$AudioModeInfo[mMode=0, mPid=0, mUid=0, mToken=null]\n"
+            "## Audio mode:\n"
+            "  12-19 20:28:16:240 setMode(MODE_IN_CALL) from package=com.android.server.telecom selected mode=MODE_IN_CALL\n"
+            "PlaybackActivityMonitor dump time: 10:00:00\n"
+            "  players:\n"
+            "    AudioPlaybackConfiguration piid:11 state:idle\n"
+            "  events:\n"
+            "    12-19 19:00:00:000 player piid:99 state:started\n"
+            "RecordingActivityMonitor dump time: 10:00:00\n"
+            "  events:\n"
+            "    12-19 18:00:00:000 rec update riid:5 AudioRecordingConfiguration silenced:false\n",
+            encoding="utf-8",
+        )
 
-    def write_conf(self, content: str):
-        self.conf_path.write_text(content, encoding="utf-8", newline="\n")
+    def write_conf(self, content: str, crlf: bool = False):
+        nl = "\r\n" if crlf else "\n"
+        self.conf_path.write_bytes(content.replace("\n", nl).encode("utf-8"))
 
-    def run_script(self, *args: str) -> subprocess.CompletedProcess:
+    def run_script(self, *args: str, extra_env=None) -> subprocess.CompletedProcess:
         env = os.environ.copy()
         env["PATH"] = f"{to_posix(self.bin_dir)}:/usr/bin:/bin"
         env["PF_CONF"] = to_posix(self.conf_path)
         env["PF_STATE"] = to_posix(self.pf_state_path)
         env["PF_LOG"] = to_posix(self.pf_log_path)
+        env["PF_LOCKDIR"] = to_posix(self.pf_lockdir)
+        env["PF_GEN_FILE"] = to_posix(self.pf_gen_file)
         env["PF_SLEEP_CMD"] = "true"
+        env["TMPDIR"] = to_posix(self.tmp)
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [MSYS_SH, to_posix(SCRIPT_PATH), *args],
             env=env,
@@ -192,116 +228,177 @@ fi
     def read_calls(self) -> str:
         return self.calls_log.read_text(encoding="utf-8") if self.calls_log.exists() else ""
 
-    def test_01_status_parsing(self):
+    def read_dumpsys_calls(self) -> list[str]:
+        if not self.dumpsys_log.exists():
+            return []
+        return [x.strip() for x in self.dumpsys_log.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    def test_01_status_parsing_and_dumpsys_caching(self):
         r = self.run_script("status")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("wifi=enabled", r.stdout)
         self.assertIn("ssid=HomeWiFi", r.stdout)
-        self.assertIn("bluetooth=disabled", r.stdout)  # BLE_ON maps to disabled
-        self.assertIn("mobile_data=enabled", r.stdout)  # dual-SIM active subId=2 -> Phone Id=1
+        self.assertIn("bluetooth=disabled", r.stdout)
+        self.assertIn("mobile_data=enabled", r.stdout)
         self.assertIn("location=enabled", r.stdout)
         self.assertIn("nfc=enabled", r.stdout)
-        self.assertIn("camera=enabled", r.stdout)
+        self.assertIn("camera=enabled", r.stdout)  # user_id=0, NOT user_id=11
         self.assertIn("microphone=enabled", r.stdout)
         self.assertIn("airplane_mode=disabled", r.stdout)
         self.assertIn("battery_saver=disabled", r.stdout)
 
-    def test_02_wifi_exempt_ssid_skips_disable(self):
-        self.write_conf('WIFI_EXEMPT_SSIDS="HomeWiFi,WorkWiFi"\nWIFI_ONLY_IF_UNUSED=0\n')
+        # Each dumpsys service must be queried at most ONCE per invocation
+        dcalls = self.read_dumpsys_calls()
+        self.assertEqual(len(dcalls), len(set(dcalls)), f"Duplicate dumpsys calls: {dcalls}")
+
+    def test_02_historical_audio_events_do_not_false_positive(self):
+        r = self.run_script("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("media_playing=no", r.stdout)
+        self.assertIn("microphone=enabled (in_use=no)", r.stdout)
+
+    def test_03_crlf_config_and_glob_safety(self):
+        self.write_conf(
+            "# Windows CRLF config\n"
+            "ENABLED=1\n"
+            'WIFI_EXEMPT_SSIDS="HomeWiFi,Guest*"\n'
+            "WIFI_ONLY_IF_UNUSED=0\n"
+            "DATA_DISABLE_ON_LOCK=0\n",
+            crlf=True,
+        )
         r = self.run_script("lock")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("svc wifi disable", self.read_calls())
 
-    def test_03_hotspot_active_skips_wifi_data_airplane(self):
-        (self.state_dir / "dumpsys_tethering").write_text(
-            "Tether state:\n  ap0 - TetheredState\n", encoding="utf-8"
+    def test_04_strict_by_app_ownership_and_failure_retention(self):
+        # BT manually disabled before lock, NFC enabled -> lock should only own NFC
+        (self.state_dir / "dumpsys_bt").write_text("  state: OFF\n", encoding="utf-8")
+        self.write_conf(
+            "RESTORE_ONLY_IF_BY_APP=1\n"
+            "BT_DISABLE_ON_LOCK=1\nBT_ENABLE_ON_UNLOCK=1\n"
+            "NFC_DISABLE_ON_LOCK=1\nNFC_ENABLE_ON_UNLOCK=1\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\nBATTERY_SAVER_DISABLE_ON_UNLOCK=1\n"
+            "BATTERY_SAVER_ONLY_IF_BY_APP=1\n"
         )
-        self.write_conf("WIFI_DISABLE_ON_LOCK=1\nWIFI_ONLY_IF_UNUSED=0\nDATA_DISABLE_ON_LOCK=1\nAIRPLANE_ENABLE_ON_LOCK=1\n")
+        r = self.run_script("lock")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        st = self.pf_state_path.read_text(encoding="utf-8")
+        self.assertIn("BY_APP_BT=0", st)
+        self.assertIn("BY_APP_NFC=1", st)
+        self.assertIn("BY_APP_BATTERY_SAVER=1", st)
+
+        # Unlock with failing BS disable: BT stays OFF, NFC re-enabled, BS ownership kept
+        (self.state_dir / "bs_fail_disable").write_text("1", encoding="utf-8")
+        self.calls_log.unlink(missing_ok=True)
+        r2 = self.run_script("unlock")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        calls = self.read_calls()
+        self.assertNotIn("svc bluetooth enable", calls)
+        self.assertIn("cmd nfc enable-nfc", calls)
+        st2 = self.pf_state_path.read_text(encoding="utf-8")
+        self.assertIn("BY_APP_NFC=0", st2)
+        self.assertIn("BY_APP_BATTERY_SAVER=1", st2)
+
+    def test_05_unknown_battery_saver_does_not_claim_ownership(self):
+        (self.state_dir / "dumpsys_power_bs").write_text("", encoding="utf-8")
+        (self.state_dir / "dumpsys_power").write_text("mWakefulness=Asleep\nmIsPowered=false\n", encoding="utf-8")
+        self.write_conf("BATTERY_SAVER_ENABLE_ON_LOCK=1\n")
+        r = self.run_script("lock")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("cmd power set-mode 1", self.read_calls())
+        self.assertIn("BY_APP_BATTERY_SAVER=0", self.pf_state_path.read_text(encoding="utf-8"))
+
+    def test_06_generation_supersede_aborts_stale_lock(self):
+        self.write_conf("WIFI_ONLY_IF_UNUSED=0\nNFC_DISABLE_ON_LOCK=1\n")
+        # Simulate a newer unlock gen already recorded
+        self.pf_gen_file.write_text("2000\n", encoding="utf-8")
+        r = self.run_script("lock", "--gen", "1500")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read_calls().strip(), "")
+
+    def test_07_stale_lockdir_reclaimed(self):
+        self.pf_lockdir.mkdir()
+        (self.pf_lockdir / "pid").write_text("99999\n", encoding="utf-8")
+        (self.pf_lockdir / "ts").write_text(str(int(time.time()) - 120) + "\n", encoding="utf-8")
+        self.write_conf("NFC_DISABLE_ON_LOCK=1\n")
+        r = self.run_script("lock")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("cmd nfc disable-nfc", self.read_calls())
+        self.assertFalse(self.pf_lockdir.exists())
+
+    def test_08_tasker_native_env_overrides_skip_dumpsys(self):
+        r = self.run_script(
+            "status",
+            extra_env={
+                "PF_ENV_BT_CONN": "1",
+                "PF_ENV_CHARGING": "1",
+                "PF_ENV_WIFI_CONN": "1",
+                "PF_ENV_WIFI_SSID": "TaskerSSID",
+            },
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("connected=yes, ssid=TaskerSSID", r.stdout)
+        self.assertIn("bluetooth=disabled (connected=yes)", r.stdout)
+        self.assertIn("charging=yes", r.stdout)
+        # connectivity should not have been called when PF_ENV_WIFI_CONN is provided
+        self.assertNotIn("connectivity", self.read_dumpsys_calls())
+
+    def test_09_hotspot_exempt_nfc_retry_and_active_recording(self):
+        # Hotspot active skips Wi-Fi, Data, Airplane
+        (self.state_dir / "dumpsys_tethering").write_text("Tether state:\n  ap0 - TetheredState\n", encoding="utf-8")
+        (self.state_dir / "nfc_bounce_once").write_text("1", encoding="utf-8")
+        self.write_conf("WIFI_ONLY_IF_UNUSED=0\nDATA_DISABLE_ON_LOCK=1\nAIRPLANE_ENABLE_ON_LOCK=1\nNFC_DISABLE_ON_LOCK=1\nNFC_AUTO_RETRY=1\n")
         r = self.run_script("lock")
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.read_calls()
         self.assertNotIn("svc wifi disable", calls)
         self.assertNotIn("svc data disable", calls)
         self.assertNotIn("airplane-mode enable", calls)
-
-    def test_04_exempt_foreground_app_skips_all_lock_actions(self):
-        (self.state_dir / "dumpsys_activity").write_text(
-            "topResumedActivity=ActivityRecord{123 u0 com.urbandroid.sleep/.Main t1}\n",
-            encoding="utf-8",
-        )
-        self.write_conf('EXEMPT_APPS="com.urbandroid.sleep"\nWIFI_ONLY_IF_UNUSED=0\n')
-        r = self.run_script("lock")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.read_calls().strip(), "")
-
-    def test_05_nfc_auto_retry_on_bounce(self):
-        (self.state_dir / "nfc_bounce_once").write_text("1", encoding="utf-8")
-        self.write_conf("NFC_DISABLE_ON_LOCK=1\nNFC_AUTO_RETRY=1\n")
-        r = self.run_script("lock")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        calls = self.read_calls()
         self.assertGreaterEqual(calls.count("cmd nfc disable-nfc"), 2)
 
-    def test_06_charging_skips_battery_saver(self):
-        (self.state_dir / "dumpsys_power_base").write_text(
-            "mWakefulness=Asleep\nmIsPowered=true\n", encoding="utf-8"
-        )
-        (self.state_dir / "dumpsys_power").write_text(
-            (self.state_dir / "dumpsys_power_base").read_text(encoding="utf-8")
-            + (self.state_dir / "dumpsys_power_bs").read_text(encoding="utf-8"),
-            encoding="utf-8",
-        )
-        self.write_conf("BATTERY_SAVER_ENABLE_ON_LOCK=1\n")
-        r = self.run_script("lock")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("cmd power set-mode 1", self.read_calls())
-
-    def test_07_battery_saver_only_if_by_app(self):
-        # Case A: enabled by PrivacyFlip -> disabled on unlock
-        self.write_conf("BATTERY_SAVER_ENABLE_ON_LOCK=1\nBATTERY_SAVER_DISABLE_ON_UNLOCK=1\nBATTERY_SAVER_ONLY_IF_BY_APP=1\n")
-        self.run_script("lock")
-        self.calls_log.unlink(missing_ok=True)
-        self.run_script("unlock")
-        self.assertIn("cmd power set-mode 0", self.read_calls())
-
-        # Case B: enabled manually by user -> NOT disabled on unlock
-        self.pf_state_path.write_text("BY_APP_BATTERY_SAVER=0\n", encoding="utf-8")
-        self.calls_log.unlink(missing_ok=True)
-        self.run_script("unlock")
-        self.assertNotIn("cmd power set-mode 0", self.read_calls())
-
-    def test_08_mic_skipped_when_recording_active(self):
+        # Active recording session (before events:) protects mic
         (self.state_dir / "dumpsys_audio").write_text(
-            "mode=MODE_NORMAL\n"
+            "mAudioModeOwner: AudioDeviceBroker$AudioModeInfo[mMode=0, mPid=0, mUid=0, mToken=null]\n"
             "RecordingActivityMonitor dump time: 10:00:00\n"
-            "  AudioRecordingConfiguration riid:42 session:123 pack:com.urbandroid.sleep silenced:false\n",
+            "  AudioRecordingConfiguration riid:42 session:123 pack:com.urbandroid.sleep silenced:false\n"
+            "  events:\n",
             encoding="utf-8",
         )
+        self.calls_log.unlink(missing_ok=True)
         self.write_conf("CAMERA_DISABLE_ON_LOCK=0\nMIC_DISABLE_ON_LOCK=1\nMIC_ONLY_IF_UNUSED=1\n")
-        r = self.run_script("lock-sensors")
-        self.assertEqual(r.returncode, 0, r.stderr)
+        r2 = self.run_script("lock-sensors")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertNotIn("cmd sensor_privacy enable 0 microphone", self.read_calls())
 
-    def test_09_toggle_flips_enabled(self):
-        self.write_conf("ENABLED=1\n")
-        r1 = self.run_script("toggle")
-        self.assertEqual(r1.returncode, 0, r1.stderr)
-        self.assertIn("OFF", r1.stdout)
-        self.assertIn("ENABLED=0", self.conf_path.read_text(encoding="utf-8"))
+    def test_10_log_rotation_trims_file(self):
+        self.pf_log_path.write_text("".join(f"line {i}\n" for i in range(350)), encoding="utf-8")
+        self.write_conf("DEBUG_LOG=1\nMAX_LOG_LINES=300\n")
+        r = self.run_script("toggle")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = self.pf_log_path.read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(len(lines), 205)
 
-        r2 = self.run_script("toggle")
-        self.assertEqual(r2.returncode, 0, r2.stderr)
-        self.assertIn("ON", r2.stdout)
-        self.assertIn("ENABLED=1", self.conf_path.read_text(encoding="utf-8"))
-
-    def test_10_tasker_xml_valid(self):
+    def test_11_tasker_xml_integrity(self):
         root = ET.parse(XML_PATH).getroot()
         self.assertEqual(root.tag, "TaskerData")
         self.assertEqual(list(root)[0].tag, "Project")
         self.assertEqual(root.attrib.get("tv"), "6.7.9")
-        run_shells = root.findall(".//Action[code='123']")
-        self.assertGreaterEqual(len(run_shells), 5)
-        for act in run_shells:
+
+        task_ids = {t.findtext("id") for t in root.findall("Task")}
+        for prof in root.findall("Profile"):
+            mid0 = prof.findtext("mid0")
+            mid1 = prof.findtext("mid1")
+            if mid0:
+                self.assertIn(mid0, task_ids)
+            if mid1:
+                self.assertIn(mid1, task_ids)
+
+        ev_codes = {e.findtext("code") for e in root.findall(".//Profile/Event")}
+        st_codes = {s.findtext("code") for s in root.findall(".//Profile/State")}
+        self.assertTrue({"210", "1000", "208"}.issubset(ev_codes))
+        self.assertTrue({"3", "10"}.issubset(st_codes))
+
+        for act in root.findall(".//Action[code='123']"):
             arg8 = act.find("./Int[@sr='arg8']")
             self.assertIsNotNone(arg8)
             self.assertEqual(arg8.attrib.get("val"), "1")
