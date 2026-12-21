@@ -165,6 +165,12 @@ if [ "$1" = "power" ] && [ "$2" = "set-mode" ]; then
         printf "Battery saver state machine:\\n  Enabled=false\\n" > "{sd}/dumpsys_power_bs"
     fi
     cat "{sd}/dumpsys_power_base" "{sd}/dumpsys_power_bs" > "{sd}/dumpsys_power" 2>/dev/null || true
+elif [ "$1" = "wifi" ] && [ "$2" = "set-wifi-enabled" ]; then
+    if [ "$3" = "disabled" ]; then
+        echo "Wi-Fi is disabled" > "{sd}/dumpsys_wifi"
+    else
+        echo "Wi-Fi is enabled" > "{sd}/dumpsys_wifi"
+    fi
 elif [ "$1" = "connectivity" ] && [ "$2" = "airplane-mode" ]; then
     if [ ! -f "{sd}/airplane_noop" ]; then
         if [ "$3" = "enable" ]; then echo "1" > "{sd}/setting_global_airplane_mode_on"; else echo "0" > "{sd}/setting_global_airplane_mode_on"; fi
@@ -346,7 +352,9 @@ fi
         )
         r = self.run_script("lock")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("svc wifi disable", self.read_calls())
+        calls_03 = self.read_calls()
+        self.assertNotIn("svc wifi disable", calls_03)
+        self.assertNotIn("cmd wifi set-wifi-enabled disabled", calls_03)
 
     def test_04_strict_by_app_ownership_and_failure_retention(self):
         # BT manually disabled before lock, NFC enabled -> lock should only own NFC
@@ -430,6 +438,7 @@ fi
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = self.read_calls()
         self.assertNotIn("svc wifi disable", calls)
+        self.assertNotIn("cmd wifi set-wifi-enabled disabled", calls)
         self.assertNotIn("svc data disable", calls)
         self.assertNotIn("airplane-mode enable", calls)
         self.assertGreaterEqual(calls.count("cmd nfc disable-nfc"), 2)
@@ -660,6 +669,7 @@ fi
         calls = self.read_calls()
         self.assertIn("cmd nfc disable-nfc", calls)
         self.assertNotIn("svc wifi disable", calls)
+        self.assertNotIn("cmd wifi set-wifi-enabled disabled", calls)
         self.assertIn("REBLOCK_RUNS=1", self.pf_state_path.read_text(encoding="utf-8"))
 
         # Reached cap -> skipped
@@ -770,6 +780,7 @@ fi
         self.assertEqual(rc.returncode, 0, rc.stderr)
         calls = self.read_calls()
         self.assertNotIn("svc wifi disable", calls)
+        self.assertNotIn("cmd wifi set-wifi-enabled disabled", calls)
         self.assertIn("cmd nfc disable-nfc", calls)
         st = self.pf_state_path.read_text(encoding="utf-8")
         self.assertIn("BY_APP_WIFI=1", st)
@@ -788,7 +799,7 @@ fi
         self.assertIn("WIFI=enable", ru_plan.stdout)
         ru_commit = self.run_script("commit-unlock")
         self.assertEqual(ru_commit.returncode, 0, ru_commit.stderr)
-        self.assertIn("svc wifi enable", self.read_calls())
+        self.assertIn("cmd wifi set-wifi-enabled enabled", self.read_calls())
         self.assertIn("BY_APP_WIFI=0", self.pf_state_path.read_text(encoding="utf-8"))
 
         # 4) ACTION_MODE=shell skips native plan
