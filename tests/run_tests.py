@@ -603,6 +603,17 @@ fi
         self.assertIn("ON", r_enable.stdout)
         self.assertIn("ENABLED=1", self.conf_path.read_text(encoding="utf-8"))
 
+    def test_16_pixel9_uppercase_bt_state_header(self):
+        (self.state_dir / "dumpsys_bt").write_text(
+            "Bluetooth Status:\n"
+            "  State:         ON\n"
+            "  Address:       AA:BB:CC:DD:EE:FF\n",
+            encoding="utf-8",
+        )
+        r = self.run_script("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("bluetooth=enabled", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
