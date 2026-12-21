@@ -4,6 +4,14 @@
 # Global master switch (1 = enabled, 0 = disabled)
 ENABLED=1
 
+# Privilege backend: auto | root | shizuku | direct
+# Note: Dhizuku requires Java Device Owner Binder APIs and cannot run from pure shell.
+PRIVILEGE_BACKEND="auto"
+
+# Keep Off While Locked (opt-in, matches upstream ReblockWatcher behavior)
+KEEP_OFF_WHILE_LOCKED=0
+MAX_REBLOCKS_PER_LOCK=5
+
 # Default delays in seconds.
 # Note: in Tasker, PF_LOCK_DELAY controls the wait before `lock` runs (default 10s).
 LOCK_DELAY=10
