@@ -7,6 +7,7 @@ PF_STATE="${PF_STATE:-/sdcard/Tasker/configs/privacyflip.state}"
 PF_LOG="${PF_LOG:-/sdcard/Tasker/log/privacyflip.log}"
 PF_LOCKDIR="${PF_LOCKDIR:-$(dirname "$PF_STATE")/.privacyflip.lock}"
 PF_GEN_FILE="${PF_GEN_FILE:-$(dirname "$PF_STATE")/.privacyflip.unlock_gen}"
+PF_PENDING_FILE="${PF_PENDING_FILE:-$(dirname "$PF_STATE")/.privacyflip.pending}"
 PF_SLEEP_CMD="${PF_SLEEP_CMD:-sleep}"
 
 # Optional Tasker native state overrides (avoid fragile dumpsys parsing when provided)
@@ -16,10 +17,12 @@ PF_ENV_WIFI_SSID="${PF_ENV_WIFI_SSID:-}"
 PF_ENV_WIFI_CONN="${PF_ENV_WIFI_CONN:-}"
 PF_ENV_GEN="${PF_ENV_GEN:-}"
 PF_ENV_LOCKED="${PF_ENV_LOCKED:-}"
+PF_ENV_ACTION_MODE="${PF_ENV_ACTION_MODE:-}"
 
 # ---------- Defaults (match config/privacyflip.conf.example) ----------
 ENABLED=1
 PRIVILEGE_BACKEND="auto"
+ACTION_MODE="native"
 KEEP_OFF_WHILE_LOCKED=0
 MAX_REBLOCKS_PER_LOCK=5
 LOCK_DELAY=10
@@ -221,6 +224,7 @@ _assign_kv() {
         case "$_k" in
             ENABLED) ENABLED="$_v" ;;
             PRIVILEGE_BACKEND) PRIVILEGE_BACKEND="$_v" ;;
+            ACTION_MODE) ACTION_MODE="$_v" ;;
             KEEP_OFF_WHILE_LOCKED) KEEP_OFF_WHILE_LOCKED="$_v" ;;
             MAX_REBLOCKS_PER_LOCK) MAX_REBLOCKS_PER_LOCK="$_v" ;;
             LOCK_DELAY) LOCK_DELAY="$_v" ;;
@@ -277,6 +281,12 @@ _assign_kv() {
             BY_APP_BATTERY_SAVER) BY_APP_BATTERY_SAVER="$_v" ;;
             REBLOCK_RUNS) REBLOCK_RUNS="$_v" ;;
         esac
+    elif [ "$_scope" = "pending" ]; then
+        case "$_k" in
+            PENDING_OP) PENDING_OP="$_v" ;;
+            PENDING_GEN) PENDING_GEN="$_v" ;;
+            PENDING_ITEMS) PENDING_ITEMS="$_v" ;;
+        esac
     fi
 }
 
@@ -309,6 +319,88 @@ load_config() {
 
 load_state() {
     _load_kv_file "$PF_STATE" "state"
+}
+
+effective_action_mode() {
+    case "$PF_ENV_ACTION_MODE" in
+        native|shell) echo "$PF_ENV_ACTION_MODE"; return 0 ;;
+    esac
+    case "$ACTION_MODE" in
+        shell) echo "shell" ;;
+        *) echo "native" ;;
+    esac
+}
+
+PENDING_OP=""
+PENDING_GEN=""
+PENDING_ITEMS=""
+
+save_pending() {
+    _op="$1"
+    _gen="$2"
+    _items="$3"
+    ensure_parent_dir "$PF_PENDING_FILE"
+    _tmp="${PF_PENDING_FILE}.tmp.$$"
+    cat > "$_tmp" <<EOF
+PENDING_OP=$_op
+PENDING_GEN=$_gen
+PENDING_ITEMS=$_items
+EOF
+    mv -f "$_tmp" "$PF_PENDING_FILE"
+}
+
+load_pending() {
+    PENDING_OP=""
+    PENDING_GEN=""
+    PENDING_ITEMS=""
+    _load_kv_file "$PF_PENDING_FILE" "pending"
+}
+
+clear_pending() {
+    rm -f "$PF_PENDING_FILE" 2>/dev/null || true
+}
+
+reconcile_interrupted_pending_on_unlock() {
+    [ -f "$PF_PENDING_FILE" ] || return 0
+    load_pending
+    if [ "$PENDING_OP" = "lock" ] && [ -n "$PENDING_ITEMS" ]; then
+        _changed=0
+        for _tok in $PENDING_ITEMS; do
+            case "$_tok" in
+                WIFI=disable)
+                    invalidate_cache wifi
+                    [ "$(get_wifi_state)" = "disabled" ] && BY_APP_WIFI=1 && _changed=1
+                    ;;
+                BT=disable)
+                    invalidate_cache bluetooth_manager
+                    [ "$(get_bt_state)" = "disabled" ] && BY_APP_BT=1 && _changed=1
+                    ;;
+                DATA=disable)
+                    invalidate_cache telephony.registry
+                    [ "$(get_data_state)" = "disabled" ] && BY_APP_DATA=1 && _changed=1
+                    ;;
+                LOCATION=disable)
+                    [ "$(get_location_state)" = "disabled" ] && BY_APP_LOCATION=1 && _changed=1
+                    ;;
+                NFC=disable)
+                    invalidate_cache nfc
+                    [ "$(get_nfc_state)" = "disabled" ] && BY_APP_NFC=1 && _changed=1
+                    ;;
+                AIRPLANE=enable)
+                    [ "$(get_airplane_state)" = "enabled" ] && BY_APP_AIRPLANE=1 && _changed=1
+                    ;;
+                BATTERY_SAVER=enable)
+                    invalidate_cache power
+                    [ "$(get_battery_saver_state)" = "enabled" ] && BY_APP_BATTERY_SAVER=1 && _changed=1
+                    ;;
+            esac
+        done
+        if [ "$_changed" = "1" ]; then
+            log_msg "INFO" "reconciled interrupted pending lock items before unlock"
+            save_state
+        fi
+    fi
+    clear_pending
 }
 
 save_state() {
@@ -1236,6 +1328,7 @@ _should_restore() {
 }
 
 cmd_unlock() {
+    _after_native="${1:-0}"
     # Record unlock generation BEFORE acquiring lock so any in-flight lock aborts promptly.
     record_unlock_gen "$PF_ENV_GEN"
 
@@ -1250,6 +1343,7 @@ cmd_unlock() {
 
     acquire_lock || return 1
     load_state
+    reconcile_interrupted_pending_on_unlock
     REBLOCK_RUNS=0
 
     # Restore sensors immediately
@@ -1337,8 +1431,9 @@ cmd_unlock() {
     # Regular radios & services
     if [ "$WIFI_ENABLE_ON_UNLOCK" = "1" ]; then
         if _should_restore "$BY_APP_WIFI" "$RESTORE_ONLY_IF_BY_APP"; then
+            invalidate_cache wifi
             _ws=$(get_wifi_state)
-            if [ "$WIFI_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ws" = "enabled" ]; then
+            if [ "$_ws" = "enabled" ] && { [ "$_after_native" = "1" ] || [ "$WIFI_ONLY_IF_NOT_ENABLED" = "1" ]; }; then
                 BY_APP_WIFI=0
                 log_msg "INFO" "Wi-Fi already enabled on unlock"
             else
@@ -1357,8 +1452,9 @@ cmd_unlock() {
 
     if [ "$BT_ENABLE_ON_UNLOCK" = "1" ]; then
         if _should_restore "$BY_APP_BT" "$RESTORE_ONLY_IF_BY_APP"; then
+            invalidate_cache bluetooth_manager
             _bs=$(get_bt_state)
-            if [ "$BT_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_bs" = "enabled" ]; then
+            if [ "$_bs" = "enabled" ] && { [ "$_after_native" = "1" ] || [ "$BT_ONLY_IF_NOT_ENABLED" = "1" ]; }; then
                 BY_APP_BT=0
                 log_msg "INFO" "Bluetooth already enabled on unlock"
             else
@@ -1377,8 +1473,9 @@ cmd_unlock() {
 
     if [ "$DATA_ENABLE_ON_UNLOCK" = "1" ]; then
         if _should_restore "$BY_APP_DATA" "$RESTORE_ONLY_IF_BY_APP"; then
+            invalidate_cache telephony.registry
             _ds=$(get_data_state)
-            if [ "$DATA_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ds" = "enabled" ]; then
+            if [ "$_ds" = "enabled" ] && { [ "$_after_native" = "1" ] || [ "$DATA_ONLY_IF_NOT_ENABLED" = "1" ]; }; then
                 BY_APP_DATA=0
                 log_msg "INFO" "Mobile Data already enabled on unlock"
             else
@@ -1398,7 +1495,7 @@ cmd_unlock() {
     if [ "$LOCATION_ENABLE_ON_UNLOCK" = "1" ]; then
         if _should_restore "$BY_APP_LOCATION" "$RESTORE_ONLY_IF_BY_APP"; then
             _ls=$(get_location_state)
-            if [ "$LOCATION_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ls" = "enabled" ]; then
+            if [ "$_ls" = "enabled" ] && { [ "$_after_native" = "1" ] || [ "$LOCATION_ONLY_IF_NOT_ENABLED" = "1" ]; }; then
                 BY_APP_LOCATION=0
                 log_msg "INFO" "Location already enabled on unlock"
             else
@@ -1417,8 +1514,9 @@ cmd_unlock() {
 
     if [ "$NFC_ENABLE_ON_UNLOCK" = "1" ]; then
         if _should_restore "$BY_APP_NFC" "$RESTORE_ONLY_IF_BY_APP"; then
+            invalidate_cache nfc
             _ns=$(get_nfc_state)
-            if [ "$NFC_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ns" = "enabled" ]; then
+            if [ "$_ns" = "enabled" ] && { [ "$_after_native" = "1" ] || [ "$NFC_ONLY_IF_NOT_ENABLED" = "1" ]; }; then
                 BY_APP_NFC=0
                 log_msg "INFO" "NFC already enabled on unlock"
             else
@@ -1582,6 +1680,434 @@ cmd_reblock() {
     save_state
 }
 
+# ---------- Native-first plan / commit subcommands ----------
+_append_item() {
+    if [ -z "$_plan_items" ]; then
+        _plan_items="$1"
+    else
+        _plan_items="$_plan_items $1"
+    fi
+}
+
+cmd_plan_lock() {
+    if [ "$ENABLED" != "1" ]; then
+        clear_pending
+        echo "MODE=skip"
+        return 0
+    fi
+    if [ "$(effective_action_mode)" = "shell" ]; then
+        clear_pending
+        echo "MODE=shell"
+        return 0
+    fi
+    acquire_lock || return 1
+    load_state
+    if is_superseded || ! is_screen_locked || is_exempt_app_foreground; then
+        clear_pending
+        echo "MODE=skip"
+        return 0
+    fi
+
+    _hotspot=0
+    is_hotspot_active && _hotspot=1
+    _plan_items=""
+
+    if [ "$WIFI_DISABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ] && ! is_wifi_ssid_exempt; then
+        if ! { [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && is_wifi_connected; }; then
+            [ "$(get_wifi_state)" = "enabled" ] && _append_item "WIFI=disable"
+        fi
+    fi
+    if [ "$BT_DISABLE_ON_LOCK" = "1" ]; then
+        if ! { [ "$BT_ONLY_IF_UNUSED" = "1" ] && is_bt_connected; }; then
+            [ "$(get_bt_state)" = "enabled" ] && _append_item "BT=disable"
+        fi
+    fi
+    if [ "$DATA_DISABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ]; then
+        if ! { [ "$DATA_ONLY_IF_UNUSED" = "1" ] && is_media_playing; }; then
+            [ "$(get_data_state)" = "enabled" ] && _append_item "DATA=disable"
+        fi
+    fi
+    if [ "$LOCATION_DISABLE_ON_LOCK" = "1" ]; then
+        if ! { [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && is_location_in_use; }; then
+            [ "$(get_location_state)" = "enabled" ] && _append_item "LOCATION=disable"
+        fi
+    fi
+    if [ "$NFC_DISABLE_ON_LOCK" = "1" ]; then
+        [ "$(get_nfc_state)" = "enabled" ] && _append_item "NFC=disable"
+    fi
+    if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ]; then
+        [ "$(get_airplane_state)" = "disabled" ] && _append_item "AIRPLANE=enable"
+    fi
+    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && ! is_charging; then
+        [ "$(get_battery_saver_state)" = "disabled" ] && _append_item "BATTERY_SAVER=enable"
+    fi
+
+    save_pending "lock" "$_LOCK_GEN" "$_plan_items"
+    echo "MODE=native"
+    for _tok in $_plan_items; do
+        echo "$_tok"
+    done
+}
+
+_commit_one_lock_item() {
+    _tok="$1"
+    case "$_tok" in
+        WIFI=disable)
+            invalidate_cache wifi
+            if [ "$(get_wifi_state)" = "disabled" ]; then
+                BY_APP_WIFI=1
+                log_msg "INFO" "Wi-Fi disabled via Tasker native action"
+            else
+                set_wifi disable
+                if verify_state "get_wifi_state" "disabled" 3 0.3 "wifi"; then
+                    BY_APP_WIFI=1
+                    log_msg "INFO" "Wi-Fi disabled via shell fallback"
+                else
+                    log_msg "WARN" "Wi-Fi did not read back as disabled; ownership not claimed"
+                fi
+            fi
+            ;;
+        BT=disable)
+            invalidate_cache bluetooth_manager
+            if [ "$(get_bt_state)" = "disabled" ]; then
+                BY_APP_BT=1
+                log_msg "INFO" "Bluetooth disabled via Tasker native action"
+            else
+                set_bt disable
+                if verify_state "get_bt_state" "disabled" 3 0.3 "bluetooth_manager"; then
+                    BY_APP_BT=1
+                    log_msg "INFO" "Bluetooth disabled via shell fallback"
+                else
+                    log_msg "WARN" "Bluetooth did not read back as disabled; ownership not claimed"
+                fi
+            fi
+            ;;
+        DATA=disable)
+            invalidate_cache telephony.registry
+            if [ "$(get_data_state)" = "disabled" ]; then
+                BY_APP_DATA=1
+                log_msg "INFO" "Mobile Data disabled via Tasker native action"
+            else
+                set_data disable
+                if verify_state "get_data_state" "disabled" 3 0.3 "telephony.registry"; then
+                    BY_APP_DATA=1
+                    log_msg "INFO" "Mobile Data disabled via shell fallback"
+                else
+                    log_msg "WARN" "Mobile Data did not read back as disabled; ownership not claimed"
+                fi
+            fi
+            ;;
+        LOCATION=disable)
+            if [ "$(get_location_state)" = "disabled" ]; then
+                BY_APP_LOCATION=1
+                log_msg "INFO" "Location disabled via Tasker native action"
+            else
+                set_location disable
+                if verify_state "get_location_state" "disabled" 2 0.2 ""; then
+                    BY_APP_LOCATION=1
+                    log_msg "INFO" "Location disabled via shell fallback"
+                else
+                    log_msg "WARN" "Location did not read back as disabled; ownership not claimed"
+                fi
+            fi
+            ;;
+        NFC=disable)
+            invalidate_cache nfc
+            if [ "$(get_nfc_state)" = "disabled" ]; then
+                BY_APP_NFC=1
+                log_msg "INFO" "NFC disabled via Tasker native action"
+            else
+                set_nfc disable
+                if verify_state "get_nfc_state" "disabled" 4 0.4 "nfc"; then
+                    BY_APP_NFC=1
+                    log_msg "INFO" "NFC disabled via shell fallback"
+                else
+                    log_msg "WARN" "NFC did not read back as disabled; ownership not claimed"
+                fi
+            fi
+            ;;
+        AIRPLANE=enable)
+            if [ "$(get_airplane_state)" = "enabled" ]; then
+                BY_APP_AIRPLANE=1
+                log_msg "INFO" "Airplane Mode enabled via Tasker native action"
+            else
+                set_airplane enable
+                if verify_state "get_airplane_state" "enabled" 3 0.3 ""; then
+                    BY_APP_AIRPLANE=1
+                    log_msg "INFO" "Airplane Mode enabled via shell fallback"
+                else
+                    log_msg "WARN" "Airplane Mode did not read back as enabled; ownership not claimed"
+                fi
+            fi
+            ;;
+        BATTERY_SAVER=enable)
+            invalidate_cache power
+            if [ "$(get_battery_saver_state)" = "enabled" ]; then
+                BY_APP_BATTERY_SAVER=1
+                log_msg "INFO" "Battery Saver enabled via Tasker native action"
+            else
+                set_battery_saver enable
+                if verify_state "get_battery_saver_state" "enabled" 3 0.3 "power"; then
+                    BY_APP_BATTERY_SAVER=1
+                    log_msg "INFO" "Battery Saver enabled via shell fallback"
+                else
+                    log_msg "WARN" "Battery Saver did not read back as enabled; ownership not claimed"
+                fi
+            fi
+            ;;
+    esac
+}
+
+cmd_commit_lock() {
+    if [ "$ENABLED" != "1" ]; then
+        clear_pending
+        log_msg "INFO" "commit-lock skipped: global ENABLED=0"
+        return 0
+    fi
+    if [ "$(effective_action_mode)" = "shell" ] || [ ! -f "$PF_PENDING_FILE" ]; then
+        cmd_lock
+        return $?
+    fi
+    load_pending
+    if [ "$PENDING_OP" != "lock" ]; then
+        cmd_lock
+        return $?
+    fi
+    acquire_lock || return 1
+    load_state
+    _items="$PENDING_ITEMS"
+    clear_pending
+    if is_superseded || ! is_screen_locked; then
+        log_msg "INFO" "commit-lock aborted: superseded or screen unlocked"
+        save_state
+        return 0
+    fi
+    REBLOCK_RUNS=0
+    for _tok in $_items; do
+        _lock_abort_if_stale && return 0
+        _commit_one_lock_item "$_tok"
+    done
+    save_state
+}
+
+cmd_plan_unlock() {
+    record_unlock_gen "$PF_ENV_GEN"
+    if [ "$ENABLED" != "1" ]; then
+        echo "MODE=skip"
+        return 0
+    fi
+    if [ "$(effective_action_mode)" = "shell" ]; then
+        echo "MODE=shell"
+        return 0
+    fi
+    acquire_lock || return 1
+    load_state
+    reconcile_interrupted_pending_on_unlock
+
+    _plan_items=""
+    if [ "$AIRPLANE_DISABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_AIRPLANE" "$AIRPLANE_ONLY_IF_BY_APP"; then
+        [ "$(get_airplane_state)" != "disabled" ] && _append_item "AIRPLANE=disable"
+    fi
+    if [ "$BATTERY_SAVER_DISABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_BATTERY_SAVER" "$BATTERY_SAVER_ONLY_IF_BY_APP"; then
+        [ "$(get_battery_saver_state)" != "disabled" ] && _append_item "BATTERY_SAVER=disable"
+    fi
+    if [ "$WIFI_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_WIFI" "$RESTORE_ONLY_IF_BY_APP"; then
+        [ "$(get_wifi_state)" != "enabled" ] && _append_item "WIFI=enable"
+    fi
+    if [ "$BT_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_BT" "$RESTORE_ONLY_IF_BY_APP"; then
+        [ "$(get_bt_state)" != "enabled" ] && _append_item "BT=enable"
+    fi
+    if [ "$DATA_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_DATA" "$RESTORE_ONLY_IF_BY_APP"; then
+        [ "$(get_data_state)" != "enabled" ] && _append_item "DATA=enable"
+    fi
+    if [ "$LOCATION_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_LOCATION" "$RESTORE_ONLY_IF_BY_APP"; then
+        [ "$(get_location_state)" != "enabled" ] && _append_item "LOCATION=enable"
+    fi
+    if [ "$NFC_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_NFC" "$RESTORE_ONLY_IF_BY_APP"; then
+        [ "$(get_nfc_state)" != "enabled" ] && _append_item "NFC=enable"
+    fi
+
+    echo "MODE=native"
+    for _tok in $_plan_items; do
+        echo "$_tok"
+    done
+}
+
+cmd_commit_unlock() {
+    cmd_unlock 1
+}
+
+cmd_plan_reblock() {
+    if [ "$ENABLED" != "1" ] || [ "$KEEP_OFF_WHILE_LOCKED" != "1" ]; then
+        clear_pending
+        echo "MODE=skip"
+        return 0
+    fi
+    if [ "$(effective_action_mode)" = "shell" ]; then
+        clear_pending
+        echo "MODE=shell"
+        return 0
+    fi
+    acquire_lock || return 1
+    load_state
+    if is_superseded || ! is_screen_locked || is_exempt_app_foreground; then
+        clear_pending
+        echo "MODE=skip"
+        return 0
+    fi
+    _runs="$REBLOCK_RUNS"
+    case "$_runs" in ''|*[!0-9]*) _runs=0 ;; esac
+    _cap="$MAX_REBLOCKS_PER_LOCK"
+    case "$_cap" in ''|*[!0-9]*) _cap=5 ;; esac
+    if [ "$_runs" -ge "$_cap" ]; then
+        clear_pending
+        echo "MODE=skip"
+        return 0
+    fi
+
+    _hotspot=0
+    is_hotspot_active && _hotspot=1
+    _plan_items=""
+
+    if [ "$WIFI_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_WIFI" = "1" ] && [ "$_hotspot" != "1" ] && ! is_wifi_ssid_exempt; then
+        if ! { [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && is_wifi_connected; }; then
+            [ "$(get_wifi_state)" = "enabled" ] && _append_item "WIFI=disable"
+        fi
+    fi
+    if [ "$BT_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BT" = "1" ]; then
+        if ! { [ "$BT_ONLY_IF_UNUSED" = "1" ] && is_bt_connected; }; then
+            [ "$(get_bt_state)" = "enabled" ] && _append_item "BT=disable"
+        fi
+    fi
+    if [ "$DATA_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_DATA" = "1" ] && [ "$_hotspot" != "1" ]; then
+        if ! { [ "$DATA_ONLY_IF_UNUSED" = "1" ] && is_media_playing; }; then
+            [ "$(get_data_state)" = "enabled" ] && _append_item "DATA=disable"
+        fi
+    fi
+    if [ "$LOCATION_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_LOCATION" = "1" ]; then
+        if ! { [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && is_location_in_use; }; then
+            [ "$(get_location_state)" = "enabled" ] && _append_item "LOCATION=disable"
+        fi
+    fi
+    if [ "$NFC_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_NFC" = "1" ]; then
+        [ "$(get_nfc_state)" = "enabled" ] && _append_item "NFC=disable"
+    fi
+    if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_AIRPLANE" = "1" ] && [ "$_hotspot" != "1" ]; then
+        [ "$(get_airplane_state)" = "disabled" ] && _append_item "AIRPLANE=enable"
+    fi
+    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BATTERY_SAVER" = "1" ] && ! is_charging; then
+        [ "$(get_battery_saver_state)" = "disabled" ] && _append_item "BATTERY_SAVER=enable"
+    fi
+
+    save_pending "reblock" "$_LOCK_GEN" "$_plan_items"
+    echo "MODE=native"
+    for _tok in $_plan_items; do
+        echo "$_tok"
+    done
+}
+
+cmd_commit_reblock() {
+    if [ "$ENABLED" != "1" ] || [ "$KEEP_OFF_WHILE_LOCKED" != "1" ]; then
+        clear_pending
+        return 0
+    fi
+    if [ "$(effective_action_mode)" = "shell" ] || [ ! -f "$PF_PENDING_FILE" ]; then
+        cmd_reblock
+        return $?
+    fi
+    load_pending
+    if [ "$PENDING_OP" != "reblock" ]; then
+        cmd_reblock
+        return $?
+    fi
+    acquire_lock || return 1
+    load_state
+    _items="$PENDING_ITEMS"
+    clear_pending
+    if is_superseded || ! is_screen_locked; then
+        return 0
+    fi
+    _runs="$REBLOCK_RUNS"
+    case "$_runs" in ''|*[!0-9]*) _runs=0 ;; esac
+    _cap="$MAX_REBLOCKS_PER_LOCK"
+    case "$_cap" in ''|*[!0-9]*) _cap=5 ;; esac
+    if [ "$_runs" -ge "$_cap" ]; then
+        return 0
+    fi
+    _acted=0
+    for _tok in $_items; do
+        _lock_abort_if_stale && return 0
+        case "$_tok" in
+            WIFI=disable)
+                invalidate_cache wifi
+                if [ "$(get_wifi_state)" = "disabled" ]; then
+                    _acted=1; log_msg "INFO" "reblock: Wi-Fi re-disabled via native action"
+                else
+                    set_wifi disable
+                    verify_state "get_wifi_state" "disabled" 3 0.3 "wifi" && _acted=1 && log_msg "INFO" "reblock: Wi-Fi re-disabled via shell fallback"
+                fi
+                ;;
+            BT=disable)
+                invalidate_cache bluetooth_manager
+                if [ "$(get_bt_state)" = "disabled" ]; then
+                    _acted=1; log_msg "INFO" "reblock: Bluetooth re-disabled via native action"
+                else
+                    set_bt disable
+                    verify_state "get_bt_state" "disabled" 3 0.3 "bluetooth_manager" && _acted=1 && log_msg "INFO" "reblock: Bluetooth re-disabled via shell fallback"
+                fi
+                ;;
+            DATA=disable)
+                invalidate_cache telephony.registry
+                if [ "$(get_data_state)" = "disabled" ]; then
+                    _acted=1; log_msg "INFO" "reblock: Mobile Data re-disabled via native action"
+                else
+                    set_data disable
+                    verify_state "get_data_state" "disabled" 3 0.3 "telephony.registry" && _acted=1 && log_msg "INFO" "reblock: Mobile Data re-disabled via shell fallback"
+                fi
+                ;;
+            LOCATION=disable)
+                if [ "$(get_location_state)" = "disabled" ]; then
+                    _acted=1; log_msg "INFO" "reblock: Location re-disabled via native action"
+                else
+                    set_location disable
+                    verify_state "get_location_state" "disabled" 2 0.2 "" && _acted=1 && log_msg "INFO" "reblock: Location re-disabled via shell fallback"
+                fi
+                ;;
+            NFC=disable)
+                invalidate_cache nfc
+                if [ "$(get_nfc_state)" = "disabled" ]; then
+                    _acted=1; log_msg "INFO" "reblock: NFC re-disabled via native action"
+                else
+                    set_nfc disable
+                    verify_state "get_nfc_state" "disabled" 4 0.4 "nfc" && _acted=1 && log_msg "INFO" "reblock: NFC re-disabled via shell fallback"
+                fi
+                ;;
+            AIRPLANE=enable)
+                if [ "$(get_airplane_state)" = "enabled" ]; then
+                    _acted=1; log_msg "INFO" "reblock: Airplane Mode re-enabled via native action"
+                else
+                    set_airplane enable
+                    verify_state "get_airplane_state" "enabled" 3 0.3 "" && _acted=1 && log_msg "INFO" "reblock: Airplane Mode re-enabled via shell fallback"
+                fi
+                ;;
+            BATTERY_SAVER=enable)
+                invalidate_cache power
+                if [ "$(get_battery_saver_state)" = "enabled" ]; then
+                    _acted=1; log_msg "INFO" "reblock: Battery Saver re-enabled via native action"
+                else
+                    set_battery_saver enable
+                    verify_state "get_battery_saver_state" "enabled" 3 0.3 "power" && _acted=1 && log_msg "INFO" "reblock: Battery Saver re-enabled via shell fallback"
+                fi
+                ;;
+        esac
+    done
+    if [ "$_acted" = "1" ]; then
+        REBLOCK_RUNS=$((_runs + 1))
+        log_msg "INFO" "commit-reblock completed (run $REBLOCK_RUNS/$_cap)"
+    fi
+    save_state
+}
+
 cmd_toggle() {
     # Guard against turning protection OFF while locked (matches upstream TileTurnOffNeedsUnlock).
     if [ "$ENABLED" = "1" ]; then
@@ -1651,6 +2177,7 @@ cmd_status() {
     cat <<EOF
 ENABLED=$ENABLED
 PRIVILEGE_BACKEND=$PRIVILEGE_BACKEND (active=$(detect_backend))
+ACTION_MODE=$ACTION_MODE (effective=$(effective_action_mode))
 LOCK_DELAY=$LOCK_DELAY
 UNLOCK_DELAY=$UNLOCK_DELAY
 RESTORE_ONLY_IF_BY_APP=$RESTORE_ONLY_IF_BY_APP
@@ -1697,14 +2224,20 @@ _LOCK_GEN="$PF_ENV_GEN"
 case "$_cmd" in
     lock-sensors) cmd_lock_sensors ;;
     lock) cmd_lock ;;
-    unlock) cmd_unlock ;;
+    plan-lock) cmd_plan_lock ;;
+    commit-lock) cmd_commit_lock ;;
+    unlock) cmd_unlock 0 ;;
+    plan-unlock) cmd_plan_unlock ;;
+    commit-unlock) cmd_commit_unlock ;;
     reblock) cmd_reblock ;;
+    plan-reblock) cmd_plan_reblock ;;
+    commit-reblock) cmd_commit_reblock ;;
     toggle) cmd_toggle ;;
     tile-state) cmd_tile_state ;;
     status) cmd_status ;;
     check-privilege) cmd_check_privilege ;;
     *)
-        echo "Usage: $0 {lock-sensors|lock|unlock|reblock|toggle|tile-state|status|check-privilege} [--gen <N>] [--locked]" >&2
+        echo "Usage: $0 {lock-sensors|lock|plan-lock|commit-lock|unlock|plan-unlock|commit-unlock|reblock|plan-reblock|commit-reblock|toggle|tile-state|status|check-privilege} [--gen <N>] [--locked]" >&2
         exit 2
         ;;
 esac
