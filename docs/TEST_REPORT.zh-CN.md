@@ -106,6 +106,12 @@
 | 5 | 原生优先 `plan-*` / `commit-*` 流程 | `ACTION_MODE=native` 下依次运行 `plan-lock --gen 300` → `commit-lock --gen 300`（模拟原生未执行，触发 shell 回退）→ `plan-unlock --gen 301` → `commit-unlock --gen 301` | `plan-lock` 输出 `MODE=native`、`WIFI=disable`、`BT=disable`、`LOCATION=disable`；`commit-lock` 后 `wifi=disabled (BY_APP_WIFI=1)`、`location=disabled (BY_APP_LOCATION=1)`、`bluetooth=disabled (BY_APP_BT=0)`、`nfc=disabled (BY_APP_NFC=0)`；`plan-unlock` 仅输出已认领的 `WIFI=enable`、`LOCATION=enable`；`commit-unlock` 后 Wi-Fi 与 Location 恢复 `enabled` 并清零 | 正常；蓝牙与 NFC 状态受机内未冻结的原版 PrivacyFlip app 并发干扰，测试后已手动 `svc bluetooth enable` 与 `svc nfc enable` 恢复（读回均为 `ON`/`on`） |
 | 6 | 冻结原版并改用 `cmd wifi set-wifi-enabled` 后 Wi-Fi 稳定性复测 | 原版已冻结（`enabled=3`）且手机重启后，依次运行 Part A（`scan_always=1`，3 轮 `cmd wifi set-wifi-enabled`）、Part B（`scan_always=0`，2 轮并核查 `wpa_supplicant` 退出）、Part C（`privacyflip.sh lock` → `unlock`，2 轮，`AIRPLANE_ENABLE_ON_LOCK=0`） | Part A 3 轮均 `3s` 重连（`COMPLETED`）；Part B 确认 `wpa_supplicant_while_off=0` 且 2 轮均 `3s` 重连（`COMPLETED`）；Part C 2 轮均正确切换 `BY_APP_WIFI=1 → 0` 且 `2s` 重连（`COMPLETED`）；全程 `logcat` `reason=15`（`4WAY_HANDSHAKE_TIMEOUT`）增量为 `0` | 正常；停止并发切换并改用 `cmd wifi set-wifi-enabled` 后未再复现四次握手超时 |
 
+### ColorOS 13 实测踩坑记录（Wi-Fi 驱动/固件四次握手超时）
+
+- **现象**：在原版 `io.github.dorumrr.privacyflip` 仍处于启用态并发触发时，连续高频执行 `svc wifi` 与 `cmd connectivity airplane-mode` 切换后，`wlan0` 仍能正常完成关联（`Associated`），但约 9.4 秒后被对端以 `CTRL-EVENT-DISCONNECTED reason=15`（`4WAY_HANDSHAKE_TIMEOUT`，`locallyGenerated: false`）断开，随后进入 `NETWORK_SELECTION_TEMPORARY_DISABLED`。
+- **定位证据**：通过关闭 `wifi_scan_always_enabled` 与 Wi-Fi 冷重启 `wpa_supplicant`、切换飞行模式、由随机 MAC 改为设备 MAC，以及忘记网络重输密码后，均仍触发 `reason=15`；仅完整重启手机后恢复，说明问题位于 ColorOS 13 内核 Wi-Fi 驱动或 WLAN 固件的 EAPOL 状态卡死，而非路由器或 `wpa_supplicant` 配置故障。
+- **已验证规避方案与复测结果**：冻结或卸载原版 App，保持 `AIRPLANE_ENABLE_ON_LOCK=0` 且 `LOCK_DELAY >= 10`，优先使用带状态过渡等待的 `cmd wifi set-wifi-enabled`（提交 `15f6f43`）；如有需要可关闭 Wi-Fi 扫描（`wifi_scan_always_enabled=0`），让 `wlan0` 彻底下电退出而非停留在 `ScanOnlyModeState`。按上述方案复测 7 轮后，重连稳定在 2–3 秒，`reason=15` 增量为 `0`。
+
 ---
 
 ## 五、复现说明
