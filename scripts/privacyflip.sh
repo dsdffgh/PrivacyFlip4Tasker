@@ -1070,10 +1070,29 @@ restore_bs_pause_policy() {
 
 # ---------- Toggle executors ----------
 set_wifi() {
-    if [ "$1" = "enable" ]; then
-        run_priv svc wifi enable >/dev/null 2>&1
+    # Wait briefly if Wi-Fi is mid-transition to avoid stressing OEM drivers (e.g. ColorOS 13).
+    _wtry=0
+    while [ "$_wtry" -lt 3 ]; do
+        invalidate_cache wifi
+        _wcur=$(get_wifi_state)
+        [ "$_wcur" = "enabled" ] || [ "$_wcur" = "disabled" ] && break
+        "$PF_SLEEP_CMD" 1 2>/dev/null || sleep 1
+        _wtry=$((_wtry + 1))
+    done
+
+    _sdk=$(get_sdk_int)
+    if [ "$_sdk" -ge 30 ] 2>/dev/null; then
+        if [ "$1" = "enable" ]; then
+            run_priv cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || run_priv svc wifi enable >/dev/null 2>&1
+        else
+            run_priv cmd wifi set-wifi-enabled disabled >/dev/null 2>&1 || run_priv svc wifi disable >/dev/null 2>&1
+        fi
     else
-        run_priv svc wifi disable >/dev/null 2>&1
+        if [ "$1" = "enable" ]; then
+            run_priv svc wifi enable >/dev/null 2>&1
+        else
+            run_priv svc wifi disable >/dev/null 2>&1
+        fi
     fi
     _rc=$?
     invalidate_cache wifi
