@@ -501,7 +501,7 @@ get_wifi_state() {
 
 get_bt_state() {
     _f=$(cached_dumpsys bluetooth_manager)
-    _st=$(grep -E '^ *state:' "$_f" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*state:[[:space:]]*([a-z_]+).*/\1/p')
+    _st=$(grep -Ei '^ *state:' "$_f" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*state:[[:space:]]*([a-z_]+).*/\1/p')
     if [ -n "$_st" ]; then
         case "$_st" in
             on) echo "enabled"; return 0 ;;
@@ -509,7 +509,7 @@ get_bt_state() {
             *) echo "unknown"; return 0 ;;
         esac
     fi
-    _en=$(grep -E '^ *enabled:' "$_f" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*enabled:[[:space:]]*(true|false).*/\1/p')
+    _en=$(grep -Ei '^ *enabled:' "$_f" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*enabled:[[:space:]]*(true|false).*/\1/p')
     if [ "$_en" = "true" ]; then
         echo "enabled"; return 0
     elif [ "$_en" = "false" ]; then
