@@ -403,6 +403,61 @@ fi
             self.assertIsNotNone(arg8)
             self.assertEqual(arg8.attrib.get("val"), "1")
 
+    def test_12_oppo_android13_real_dumpsys_formats(self):
+        # Empty sensor_privacy (header only, never toggled) -> default allowed (enabled)
+        (self.state_dir / "dumpsys_sensor").write_text(
+            "SENSOR PRIVACY MANAGER STATE (dumpsys sensor_privacy)\n"
+            "{\n"
+            "  storage_implementation=com.android.server.sensorprivacy.SensorPrivacyStateControllerImpl\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # OPPO ColorOS prints boolean array hash for mIsDataEnabled -> fallback to mobile_data<subId>
+        (self.state_dir / "dumpsys_tel").write_text(
+            "  Phone Id=0\n    mIsDataEnabled=[Z@f8df991\n"
+            "  Phone Id=1\n    mIsDataEnabled=[Z@f8df991\n"
+            "  mActiveDataSubId=3\n",
+            encoding="utf-8",
+        )
+        (self.state_dir / "setting_global_mobile_data3").write_text("1\n", encoding="utf-8")
+        # Android 13 AudioModeInfo string enum MODE_IN_CALL & PlaybackActivityMonitor active players
+        (self.state_dir / "dumpsys_audio").write_text(
+            "  mAudioModeOwner: AudioModeInfo: mMode=MODE_IN_CALL, mPid=1234, mUid=1000\n"
+            "PlaybackActivityMonitor dump time: 10:03:28\n\n"
+            "  playback listeners:\n"
+            " (S)com.android.server.audio.PlaybackActivityMonitor$PlayMonitorClient@f14e769\n\n"
+            "  players:\n"
+            "  AudioPlaybackConfiguration piid:279 state:idle\n"
+            "  AudioPlaybackConfiguration piid:391 deviceId:3 state:started attr:USAGE_MEDIA\n\n"
+            "  ducked players piids:\n"
+            "  faded out players piids:\n"
+            "  muted player piids due to call/ring:\n"
+            "  banned uids:\n",
+            encoding="utf-8",
+        )
+        r = self.run_script("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("camera=enabled", r.stdout)
+        self.assertIn("microphone=enabled (in_use=yes)", r.stdout)
+        self.assertIn("mobile_data=enabled (media_playing=yes)", r.stdout)
+
+        # Ensure mMode=MODE_NORMAL + only paused/idle players + historical events reports no
+        (self.state_dir / "dumpsys_audio").write_text(
+            "  mAudioModeOwner: AudioModeInfo: mMode=MODE_NORMAL, mPid=0, mUid=0\n"
+            "  12-19 20:28:16 setMode(MODE_IN_CALL) selected mode=MODE_IN_CALL\n"
+            "PlaybackActivityMonitor dump time: 10:03:28\n"
+            "  players:\n"
+            "  AudioPlaybackConfiguration piid:327 state:paused\n"
+            "  ducked players piids:\n"
+            "  events:\n"
+            "  12-19 19:00:00 player piid:99 state:started\n",
+            encoding="utf-8",
+        )
+        r2 = self.run_script("status")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("microphone=enabled (in_use=no)", r2.stdout)
+        self.assertIn("media_playing=no", r2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
