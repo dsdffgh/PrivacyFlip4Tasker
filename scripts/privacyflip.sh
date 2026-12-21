@@ -1327,28 +1327,51 @@ _should_restore() {
     return 0
 }
 
+has_any_owned_feature() {
+    [ "$BY_APP_WIFI" = "1" ] && return 0
+    [ "$BY_APP_BT" = "1" ] && return 0
+    [ "$BY_APP_DATA" = "1" ] && return 0
+    [ "$BY_APP_LOCATION" = "1" ] && return 0
+    [ "$BY_APP_NFC" = "1" ] && return 0
+    [ "$BY_APP_CAMERA" = "1" ] && return 0
+    [ "$BY_APP_MIC" = "1" ] && return 0
+    [ "$BY_APP_AIRPLANE" = "1" ] && return 0
+    [ "$BY_APP_BATTERY_SAVER" = "1" ] && return 0
+    [ "${BY_APP_BS_CONSTANTS:-0}" = "1" ] && return 0
+    return 1
+}
+
 cmd_unlock() {
     _after_native="${1:-0}"
     # Record unlock generation BEFORE acquiring lock so any in-flight lock aborts promptly.
     record_unlock_gen "$PF_ENV_GEN"
 
-    if [ "$ENABLED" != "1" ]; then
-        log_msg "INFO" "unlock skipped: global ENABLED=0"
-        return 0
-    fi
-
-    if [ "$UNLOCK_DELAY" -gt 0 ] 2>/dev/null; then
+    if [ "$ENABLED" = "1" ] && [ "$UNLOCK_DELAY" -gt 0 ] 2>/dev/null; then
         "$PF_SLEEP_CMD" "$UNLOCK_DELAY"
     fi
 
     acquire_lock || return 1
     load_state
     reconcile_interrupted_pending_on_unlock
+
+    _restore_only_reg="$RESTORE_ONLY_IF_BY_APP"
+    _restore_only_air="$AIRPLANE_ONLY_IF_BY_APP"
+    _restore_only_bs="$BATTERY_SAVER_ONLY_IF_BY_APP"
+    if [ "$ENABLED" != "1" ]; then
+        if ! has_any_owned_feature; then
+            log_msg "INFO" "unlock skipped: global ENABLED=0 and no residual owned features"
+            return 0
+        fi
+        _restore_only_reg=1
+        _restore_only_air=1
+        _restore_only_bs=1
+        log_msg "INFO" "global ENABLED=0: restoring only residual features owned by PrivacyFlip"
+    fi
     REBLOCK_RUNS=0
 
     # Restore sensors immediately
     if [ "$CAMERA_ENABLE_ON_UNLOCK" = "1" ]; then
-        if _should_restore "$BY_APP_CAMERA" "$RESTORE_ONLY_IF_BY_APP"; then
+        if _should_restore "$BY_APP_CAMERA" "$_restore_only_reg"; then
             _cam=$(get_sensor_state 2)
             if [ "$CAMERA_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_cam" = "enabled" ]; then
                 BY_APP_CAMERA=0
@@ -1368,7 +1391,7 @@ cmd_unlock() {
     fi
 
     if [ "$MIC_ENABLE_ON_UNLOCK" = "1" ]; then
-        if _should_restore "$BY_APP_MIC" "$RESTORE_ONLY_IF_BY_APP"; then
+        if _should_restore "$BY_APP_MIC" "$_restore_only_reg"; then
             _mic=$(get_sensor_state 1)
             if [ "$MIC_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_mic" = "enabled" ]; then
                 BY_APP_MIC=0
@@ -1389,7 +1412,7 @@ cmd_unlock() {
 
     # Protection modes (turn OFF on unlock; keep BY_APP=1 if disable fails)
     if [ "$AIRPLANE_DISABLE_ON_UNLOCK" = "1" ]; then
-        if _should_restore "$BY_APP_AIRPLANE" "$AIRPLANE_ONLY_IF_BY_APP"; then
+        if _should_restore "$BY_APP_AIRPLANE" "$_restore_only_air"; then
             _as=$(get_airplane_state)
             if [ "$_as" = "disabled" ]; then
                 BY_APP_AIRPLANE=0
@@ -1409,7 +1432,7 @@ cmd_unlock() {
     fi
 
     if [ "$BATTERY_SAVER_DISABLE_ON_UNLOCK" = "1" ]; then
-        if _should_restore "$BY_APP_BATTERY_SAVER" "$BATTERY_SAVER_ONLY_IF_BY_APP"; then
+        if _should_restore "$BY_APP_BATTERY_SAVER" "$_restore_only_bs"; then
             _bvs=$(get_battery_saver_state)
             if [ "$_bvs" = "disabled" ]; then
                 BY_APP_BATTERY_SAVER=0
@@ -1430,7 +1453,7 @@ cmd_unlock() {
 
     # Regular radios & services
     if [ "$WIFI_ENABLE_ON_UNLOCK" = "1" ]; then
-        if _should_restore "$BY_APP_WIFI" "$RESTORE_ONLY_IF_BY_APP"; then
+        if _should_restore "$BY_APP_WIFI" "$_restore_only_reg"; then
             invalidate_cache wifi
             _ws=$(get_wifi_state)
             if [ "$_ws" = "enabled" ] && { [ "$_after_native" = "1" ] || [ "$WIFI_ONLY_IF_NOT_ENABLED" = "1" ]; }; then
@@ -1451,7 +1474,7 @@ cmd_unlock() {
     fi
 
     if [ "$BT_ENABLE_ON_UNLOCK" = "1" ]; then
-        if _should_restore "$BY_APP_BT" "$RESTORE_ONLY_IF_BY_APP"; then
+        if _should_restore "$BY_APP_BT" "$_restore_only_reg"; then
             invalidate_cache bluetooth_manager
             _bs=$(get_bt_state)
             if [ "$_bs" = "enabled" ] && { [ "$_after_native" = "1" ] || [ "$BT_ONLY_IF_NOT_ENABLED" = "1" ]; }; then
@@ -1472,7 +1495,7 @@ cmd_unlock() {
     fi
 
     if [ "$DATA_ENABLE_ON_UNLOCK" = "1" ]; then
-        if _should_restore "$BY_APP_DATA" "$RESTORE_ONLY_IF_BY_APP"; then
+        if _should_restore "$BY_APP_DATA" "$_restore_only_reg"; then
             invalidate_cache telephony.registry
             _ds=$(get_data_state)
             if [ "$_ds" = "enabled" ] && { [ "$_after_native" = "1" ] || [ "$DATA_ONLY_IF_NOT_ENABLED" = "1" ]; }; then
@@ -1493,7 +1516,7 @@ cmd_unlock() {
     fi
 
     if [ "$LOCATION_ENABLE_ON_UNLOCK" = "1" ]; then
-        if _should_restore "$BY_APP_LOCATION" "$RESTORE_ONLY_IF_BY_APP"; then
+        if _should_restore "$BY_APP_LOCATION" "$_restore_only_reg"; then
             _ls=$(get_location_state)
             if [ "$_ls" = "enabled" ] && { [ "$_after_native" = "1" ] || [ "$LOCATION_ONLY_IF_NOT_ENABLED" = "1" ]; }; then
                 BY_APP_LOCATION=0
@@ -1513,7 +1536,7 @@ cmd_unlock() {
     fi
 
     if [ "$NFC_ENABLE_ON_UNLOCK" = "1" ]; then
-        if _should_restore "$BY_APP_NFC" "$RESTORE_ONLY_IF_BY_APP"; then
+        if _should_restore "$BY_APP_NFC" "$_restore_only_reg"; then
             invalidate_cache nfc
             _ns=$(get_nfc_state)
             if [ "$_ns" = "enabled" ] && { [ "$_after_native" = "1" ] || [ "$NFC_ONLY_IF_NOT_ENABLED" = "1" ]; }; then
@@ -1892,38 +1915,47 @@ cmd_commit_lock() {
 
 cmd_plan_unlock() {
     record_unlock_gen "$PF_ENV_GEN"
+    acquire_lock || return 1
+    load_state
+    reconcile_interrupted_pending_on_unlock
+
+    _restore_only_reg="$RESTORE_ONLY_IF_BY_APP"
+    _restore_only_air="$AIRPLANE_ONLY_IF_BY_APP"
+    _restore_only_bs="$BATTERY_SAVER_ONLY_IF_BY_APP"
     if [ "$ENABLED" != "1" ]; then
-        echo "MODE=skip"
-        return 0
+        if ! has_any_owned_feature; then
+            echo "MODE=skip"
+            return 0
+        fi
+        _restore_only_reg=1
+        _restore_only_air=1
+        _restore_only_bs=1
     fi
     if [ "$(effective_action_mode)" = "shell" ]; then
         echo "MODE=shell"
         return 0
     fi
-    acquire_lock || return 1
-    load_state
-    reconcile_interrupted_pending_on_unlock
 
     _plan_items=""
-    if [ "$AIRPLANE_DISABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_AIRPLANE" "$AIRPLANE_ONLY_IF_BY_APP"; then
+    if [ "$AIRPLANE_DISABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_AIRPLANE" "$_restore_only_air"; then
         [ "$(get_airplane_state)" != "disabled" ] && _append_item "AIRPLANE=disable"
     fi
-    if [ "$BATTERY_SAVER_DISABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_BATTERY_SAVER" "$BATTERY_SAVER_ONLY_IF_BY_APP"; then
+    if [ "$BATTERY_SAVER_DISABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_BATTERY_SAVER" "$_restore_only_bs"; then
         [ "$(get_battery_saver_state)" != "disabled" ] && _append_item "BATTERY_SAVER=disable"
     fi
-    if [ "$WIFI_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_WIFI" "$RESTORE_ONLY_IF_BY_APP"; then
+    if [ "$WIFI_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_WIFI" "$_restore_only_reg"; then
         [ "$(get_wifi_state)" != "enabled" ] && _append_item "WIFI=enable"
     fi
-    if [ "$BT_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_BT" "$RESTORE_ONLY_IF_BY_APP"; then
+    if [ "$BT_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_BT" "$_restore_only_reg"; then
         [ "$(get_bt_state)" != "enabled" ] && _append_item "BT=enable"
     fi
-    if [ "$DATA_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_DATA" "$RESTORE_ONLY_IF_BY_APP"; then
+    if [ "$DATA_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_DATA" "$_restore_only_reg"; then
         [ "$(get_data_state)" != "enabled" ] && _append_item "DATA=enable"
     fi
-    if [ "$LOCATION_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_LOCATION" "$RESTORE_ONLY_IF_BY_APP"; then
+    if [ "$LOCATION_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_LOCATION" "$_restore_only_reg"; then
         [ "$(get_location_state)" != "enabled" ] && _append_item "LOCATION=enable"
     fi
-    if [ "$NFC_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_NFC" "$RESTORE_ONLY_IF_BY_APP"; then
+    if [ "$NFC_ENABLE_ON_UNLOCK" = "1" ] && _should_restore "$BY_APP_NFC" "$_restore_only_reg"; then
         [ "$(get_nfc_state)" != "enabled" ] && _append_item "NFC=enable"
     fi
 
