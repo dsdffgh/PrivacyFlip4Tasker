@@ -18,6 +18,9 @@ PF_ENV_GEN="${PF_ENV_GEN:-}"
 
 # ---------- Defaults (match config/privacyflip.conf.example) ----------
 ENABLED=1
+PRIVILEGE_BACKEND="auto"
+KEEP_OFF_WHILE_LOCKED=0
+MAX_REBLOCKS_PER_LOCK=5
 LOCK_DELAY=10
 UNLOCK_DELAY=0
 DEBUG_LOG=1
@@ -78,11 +81,13 @@ BY_APP_CAMERA=0
 BY_APP_MIC=0
 BY_APP_AIRPLANE=0
 BY_APP_BATTERY_SAVER=0
+REBLOCK_RUNS=0
 
 # Internal runtime state
 _CACHE_DIR=""
 _LOCK_HELD=0
 _LOCK_GEN=""
+_RESOLVED_BACKEND=""
 
 # ---------- Helpers ----------
 ensure_parent_dir() {
@@ -214,6 +219,9 @@ _assign_kv() {
     if [ "$_scope" = "conf" ]; then
         case "$_k" in
             ENABLED) ENABLED="$_v" ;;
+            PRIVILEGE_BACKEND) PRIVILEGE_BACKEND="$_v" ;;
+            KEEP_OFF_WHILE_LOCKED) KEEP_OFF_WHILE_LOCKED="$_v" ;;
+            MAX_REBLOCKS_PER_LOCK) MAX_REBLOCKS_PER_LOCK="$_v" ;;
             LOCK_DELAY) LOCK_DELAY="$_v" ;;
             UNLOCK_DELAY) UNLOCK_DELAY="$_v" ;;
             DEBUG_LOG) DEBUG_LOG="$_v" ;;
@@ -266,6 +274,7 @@ _assign_kv() {
             BY_APP_MIC) BY_APP_MIC="$_v" ;;
             BY_APP_AIRPLANE) BY_APP_AIRPLANE="$_v" ;;
             BY_APP_BATTERY_SAVER) BY_APP_BATTERY_SAVER="$_v" ;;
+            REBLOCK_RUNS) REBLOCK_RUNS="$_v" ;;
         esac
     fi
 }
@@ -314,6 +323,7 @@ BY_APP_CAMERA=$BY_APP_CAMERA
 BY_APP_MIC=$BY_APP_MIC
 BY_APP_AIRPLANE=$BY_APP_AIRPLANE
 BY_APP_BATTERY_SAVER=$BY_APP_BATTERY_SAVER
+REBLOCK_RUNS=$REBLOCK_RUNS
 EOF
     mv -f "$_tmp" "$PF_STATE"
 }
@@ -346,6 +356,76 @@ get_sdk_int() {
         ''|*[!0-9]*) echo "0" ;;
         *) echo "$_sdk" ;;
     esac
+}
+
+# ---------- Multi-backend privilege detection ----------
+# Priority in auto mode: root (uid 0) > root-su (su -c) > shizuku (uid 2000) > none.
+# Note: Dhizuku uses Android Device Owner Java Binder APIs and cannot be invoked from pure shell.
+detect_backend() {
+    if [ -n "$_RESOLVED_BACKEND" ]; then
+        echo "$_RESOLVED_BACKEND"
+        return 0
+    fi
+    _uid=$(id -u 2>/dev/null | tr -d '\r ')
+    case "$PRIVILEGE_BACKEND" in
+        direct)
+            _RESOLVED_BACKEND="direct"
+            ;;
+        shizuku)
+            if [ "$_uid" = "2000" ] || [ "$_uid" = "0" ]; then
+                _RESOLVED_BACKEND="shizuku"
+            else
+                _RESOLVED_BACKEND="none"
+            fi
+            ;;
+        root)
+            if [ "$_uid" = "0" ]; then
+                _RESOLVED_BACKEND="root"
+            elif command -v su >/dev/null 2>&1 && [ "$(su -c 'id -u' 2>/dev/null | tr -d '\r ')" = "0" ]; then
+                _RESOLVED_BACKEND="root-su"
+            else
+                _RESOLVED_BACKEND="none"
+            fi
+            ;;
+        *)
+            if [ "$_uid" = "0" ]; then
+                _RESOLVED_BACKEND="root"
+            elif command -v su >/dev/null 2>&1 && [ "$(su -c 'id -u' 2>/dev/null | tr -d '\r ')" = "0" ]; then
+                _RESOLVED_BACKEND="root-su"
+            elif [ "$_uid" = "2000" ]; then
+                _RESOLVED_BACKEND="shizuku"
+            else
+                _RESOLVED_BACKEND="none"
+            fi
+            ;;
+    esac
+    echo "$_RESOLVED_BACKEND"
+}
+
+has_privilege() {
+    _b=$(detect_backend)
+    [ "$_b" != "none" ]
+}
+
+run_priv() {
+    _b=$(detect_backend)
+    if [ "$_b" = "root-su" ]; then
+        su -c "$*"
+    else
+        "$@"
+    fi
+}
+
+cmd_check_privilege() {
+    _b=$(detect_backend)
+    if [ "$_b" != "none" ]; then
+        echo "BACKEND=$_b"
+        echo "PRIVILEGE_OK=1"
+        return 0
+    fi
+    echo "BACKEND=none"
+    echo "PRIVILEGE_OK=0"
+    return 1
 }
 
 # ---------- Generation (supersede) helpers ----------
@@ -746,35 +826,35 @@ is_charging() {
 set_wifi() {
     invalidate_cache wifi
     if [ "$1" = "enable" ]; then
-        svc wifi enable >/dev/null 2>&1
+        run_priv svc wifi enable >/dev/null 2>&1
     else
-        svc wifi disable >/dev/null 2>&1
+        run_priv svc wifi disable >/dev/null 2>&1
     fi
 }
 
 set_bt() {
     invalidate_cache bluetooth_manager
     if [ "$1" = "enable" ]; then
-        svc bluetooth enable >/dev/null 2>&1
+        run_priv svc bluetooth enable >/dev/null 2>&1
     else
-        svc bluetooth disable >/dev/null 2>&1
+        run_priv svc bluetooth disable >/dev/null 2>&1
     fi
 }
 
 set_data() {
     invalidate_cache telephony.registry
     if [ "$1" = "enable" ]; then
-        svc data enable >/dev/null 2>&1
+        run_priv svc data enable >/dev/null 2>&1
     else
-        svc data disable >/dev/null 2>&1
+        run_priv svc data disable >/dev/null 2>&1
     fi
 }
 
 set_location() {
     if [ "$1" = "enable" ]; then
-        settings put secure location_mode 3 >/dev/null 2>&1
+        run_priv settings put secure location_mode 3 >/dev/null 2>&1
     else
-        settings put secure location_mode 0 >/dev/null 2>&1
+        run_priv settings put secure location_mode 0 >/dev/null 2>&1
     fi
 }
 
@@ -783,15 +863,15 @@ nfc_cmd_once() {
     _sdk=$(get_sdk_int)
     if [ "$_sdk" -ge 35 ] 2>/dev/null; then
         if [ "$_dir" = "enable" ]; then
-            cmd nfc enable-nfc >/dev/null 2>&1 || svc nfc enable >/dev/null 2>&1
+            run_priv cmd nfc enable-nfc >/dev/null 2>&1 || run_priv svc nfc enable >/dev/null 2>&1
         else
-            cmd nfc disable-nfc '[persist]' >/dev/null 2>&1 || svc nfc disable >/dev/null 2>&1
+            run_priv cmd nfc disable-nfc '[persist]' >/dev/null 2>&1 || run_priv svc nfc disable >/dev/null 2>&1
         fi
     else
         if [ "$_dir" = "enable" ]; then
-            svc nfc enable >/dev/null 2>&1 || cmd nfc enable >/dev/null 2>&1
+            run_priv svc nfc enable >/dev/null 2>&1 || run_priv cmd nfc enable >/dev/null 2>&1
         else
-            svc nfc disable >/dev/null 2>&1 || cmd nfc disable >/dev/null 2>&1
+            run_priv svc nfc disable >/dev/null 2>&1 || run_priv cmd nfc disable >/dev/null 2>&1
         fi
     fi
     _rc=$?
@@ -832,25 +912,25 @@ set_sensor() {
     _action="$2"
     invalidate_cache sensor_privacy
     if [ "$_action" = "enable" ]; then
-        cmd sensor_privacy disable 0 "$_name" >/dev/null 2>&1
+        run_priv cmd sensor_privacy disable 0 "$_name" >/dev/null 2>&1
     else
-        cmd sensor_privacy enable 0 "$_name" >/dev/null 2>&1
+        run_priv cmd sensor_privacy enable 0 "$_name" >/dev/null 2>&1
     fi
 }
 
 set_airplane() {
     if [ "$1" = "enable" ]; then
-        cmd connectivity airplane-mode enable >/dev/null 2>&1
+        run_priv cmd connectivity airplane-mode enable >/dev/null 2>&1
     else
-        cmd connectivity airplane-mode disable >/dev/null 2>&1
+        run_priv cmd connectivity airplane-mode disable >/dev/null 2>&1
     fi
 }
 
 set_battery_saver() {
     if [ "$1" = "enable" ]; then
-        cmd power set-mode 1 >/dev/null 2>&1
+        run_priv cmd power set-mode 1 >/dev/null 2>&1
     else
-        cmd power set-mode 0 >/dev/null 2>&1
+        run_priv cmd power set-mode 0 >/dev/null 2>&1
     fi
     _rc=$?
     invalidate_cache power
@@ -1333,9 +1413,11 @@ cmd_status() {
 
     cat <<EOF
 ENABLED=$ENABLED
+PRIVILEGE_BACKEND=$PRIVILEGE_BACKEND (active=$(detect_backend))
 LOCK_DELAY=$LOCK_DELAY
 UNLOCK_DELAY=$UNLOCK_DELAY
 RESTORE_ONLY_IF_BY_APP=$RESTORE_ONLY_IF_BY_APP
+KEEP_OFF_WHILE_LOCKED=$KEEP_OFF_WHILE_LOCKED (runs=$REBLOCK_RUNS/$MAX_REBLOCKS_PER_LOCK)
 wifi=$(get_wifi_state) (connected=$_wifi_conn, ssid=${_ssid:-none}, exempt=$_ssid_exempt)
 bluetooth=$(get_bt_state) (connected=$_bt_conn)
 mobile_data=$(get_data_state) (media_playing=$_media)
@@ -1377,8 +1459,9 @@ case "$_cmd" in
     unlock) cmd_unlock ;;
     toggle) cmd_toggle ;;
     status) cmd_status ;;
+    check-privilege) cmd_check_privilege ;;
     *)
-        echo "Usage: $0 {lock-sensors|lock|unlock|toggle|status} [--gen <N>]" >&2
+        echo "Usage: $0 {lock-sensors|lock|unlock|toggle|status|check-privilege} [--gen <N>]" >&2
         exit 2
         ;;
 esac
