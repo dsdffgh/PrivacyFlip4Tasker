@@ -1,65 +1,56 @@
 # PrivacyFlip4Tasker
 
-将 [dorumrr/privacyFlip](https://github.com/dorumrr/privacyFlip)（MIT）的锁屏/解锁隐私控制与智能豁免逻辑迁移为 **Tasker 6.7+ + Shizuku Shell** 方案，避免再单独常驻一个与 Tasker 状态判断互相冲突的隐私开关应用。
+将 [dorumrr/privacyFlip](https://github.com/dorumrr/privacyFlip)（MIT）的核心锁屏/解锁隐私控制迁移为 **Tasker 6.7+ 原生上下文 + Shizuku Shell** 混合方案，用于在已有 Tasker 和 Shizuku 的设备上统一管理锁屏自动化，避免多个应用同时争抢 Wi-Fi/蓝牙/传感器状态。
 
-## 与原 PrivacyFlip 的功能对照
+## 职责分工
 
-| 功能 | 原 PrivacyFlip | PrivacyFlip4Tasker |
+- **Tasker 原生负责**：息屏（`Display Off`）、解锁（`Display Unlocked`）、免锁亮屏（`Display On` + `%KEYG ~ off`）、蓝牙已连接状态（`%PF_BT_CONN`）、充电状态（`%PF_CHARGING`）、锁屏延迟（`%PF_LOCK_DELAY`）和解锁取消任务。
+- **Shizuku Shell (`scripts/privacyflip.sh`) 负责**：Tasker 本身无法稳定切换的系统开关与检测（`cmd nfc`、`cmd sensor_privacy`、`cmd power set-mode`、`settings put secure location_mode`、`svc`、`dumpsys appops` 定位检测、热点与活跃播放/录音检测）。
+
+## 功能对照与局限说明
+
+| 功能 | 状态 | 说明 |
 |---|---|---|
-| Wi-Fi 锁屏关闭 / 解锁恢复 | 支持（含已连接跳过、热点跳过） | 支持，并新增 `WIFI_EXEMPT_SSIDS`（指定 SSID 不关闭） |
-| 蓝牙锁屏关闭 / 解锁恢复 | 支持（含已连接跳过） | 支持（含 `BLE_ON` 状态识别与音频/连接状态检测） |
-| 移动数据锁屏关闭 / 解锁恢复 | 支持（含双卡、媒体播放跳过、热点跳过） | 支持 |
-| 定位锁屏关闭 / 解锁恢复 | 支持（`dumpsys appops` 排除 `android` 包） | 支持（完整移植） |
-| NFC 锁屏关闭 / 解锁恢复 | 支持（Android 15+ `cmd nfc`、Auto-Retry） | 支持（含最多 3 次自动重试） |
-| 相机隐私开关（Android 12+） | 支持（`sensor_privacy`） | 支持（锁屏瞬间执行） |
-| 麦克风隐私开关（Android 12+） | 默认锁屏关闭，仅检测通话模式 | **默认关闭**；若启用，同时检测通话与活跃录音（如 Sleep as Android / Pixel 录音机） |
-| 飞行模式 / 省电模式 | 支持（充电跳过省电模式、仅恢复自身开启的） | 支持（`privacyflip.state` 记录 `BY_APP_*`） |
-| 前台应用豁免 | 支持（需 Usage Access） | 支持（`EXEMPT_APPS`） |
-| 可配置锁屏/解锁延迟 | 支持 | 支持（`LOCK_DELAY` / `UNLOCK_DELAY`） |
-| 全局开关切换与状态查看 | 磁贴/小部件 | `PF_ToggleEnabled`、`PF_Status` 任务 |
+| Wi-Fi 锁屏关闭 / 解锁恢复 | 已实现 | 支持热点跳过与 `WIFI_EXEMPT_SSIDS` 豁免 |
+| 蓝牙锁屏关闭 / 解锁恢复 | 已实现 | 优先读取 Tasker 原生 `BT Connected` 状态，支持 `BLE_ON` |
+| 移动数据锁屏关闭 / 解锁恢复 | 已实现 | 支持双卡 `mActiveDataSubId`、热点跳过、活跃播放器跳过 |
+| 定位锁屏关闭 / 解锁恢复 | 已实现 | 移植自 `ConnectionStateChecker.kt` 的 `dumpsys appops` 检测 |
+| NFC 锁屏关闭 / 解锁恢复 | 已实现 | Android 15+ 优先 `cmd nfc`，可选最多 3 次自动重试 |
+| 相机 / 麦克风隐私开关 | 已实现 | Android 12+ `cmd sensor_privacy`；**默认关闭锁屏关麦**以保护录音 |
+| 飞行模式 / 省电模式 | 已实现 | 充电时跳过省电模式；仅恢复本脚本开启的项 |
+| 严格 `BY_APP_*` 所有权 | 已实现 | 默认 `RESTORE_ONLY_IF_BY_APP=1`，解锁时不误开手动关闭的项；恢复失败保留标记 |
+| 并发锁 / 世代号防乱序 / 原子状态写 | 已实现 | `mkdir` 互斥锁（60s stale 回收）+ `PF_ENV_GEN` supersede 检查 + `mv -f` |
+| `Keep Off While Locked`（`ReblockWatcher`） | **未迁移** | 锁屏期间被第三方/快捷设置手动重开后自动再关 |
+| Dhizuku / Sui / Root 多后端抽象 | **未迁移** | 仅面向 Tasker + Shizuku |
+| 原生快捷设置磁贴 / 桌面小部件 | **未迁移** | 可直接将 `PF_ToggleEnabled` 绑定到 Tasker 快捷磁贴 |
 
-## 前提条件
+## 与上一版相比的工程修正
 
-- Android 8.0+（相机/麦克风隐私开关需要 Android 12+）
-- Tasker 6.7+（已开启 Shizuku 权限 `Use Shizuku`）
-- Shizuku 服务运行中
+- 每次执行按服务缓存 `dumpsys` 输出到临时目录，消除重复 `dumpsys` 调用和 Android `/system/bin/printf` 的 `Argument list too long` 问题。
+- `load_config()` 与 `load_state()` 改为白名单 `KEY=VALUE` 逐行解析，兼容 Windows CRLF 换行并避免代码注入；`csv_contains()` 关闭通配符展开。
+- `is_media_playing()` 与 `is_mic_in_use()` 只解析当前活跃区段与 `mAudioModeOwner`，不再匹配 `events:` 中的历史日志。
+- 日志文件超过 `MAX_LOG_LINES`（默认 300）时自动原子裁剪至最近 200 行。
+- 增加 `PF_DisplayOnUnlocked`（`Display On` + `%KEYG ~ off`），修复免锁/Smart Lock 场景下息屏再亮屏不触发解锁恢复的问题。
 
 ## 目录结构
 
-- `scripts/privacyflip.sh`：核心 POSIX `sh` 脚本（兼容 Android toybox/mksh）
+- `scripts/privacyflip.sh`：核心 POSIX `sh` 脚本（兼容 Android `toybox`/`mksh`）
 - `config/privacyflip.conf.example`：配置模板
-- `config/privacyflip.conf`：默认配置（已关闭锁屏关麦，已配置家/公司 Wi-Fi 豁免示例）
+- `config/privacyflip.conf`：默认配置（已脱敏，不含个人 Wi-Fi SSID）
 - `tasker/PrivacyFlip4Tasker.prj.xml`：Tasker 项目文件（项目名 `PrivacyFlip`）
-- `tools/deploy.ps1`：通过 ADB 一键推送到手机并执行冒烟测试
-- `tests/run_tests.py`：基于 mock 命令的离线单元测试与 XML 校验
+- `tools/deploy.ps1`：通过 ADB 推送到手机并执行 `status` 冒烟测试
+- `tests/run_tests.py`：离线回归测试（含历史日志噪音、多用户干扰、CRLF、并发锁、世代号与 XML 完整性校验）
 
-## 部署步骤
+## 部署与配置
 
-1. 连接已开启 USB 调试的手机，在仓库根目录运行：
-
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\tools\deploy.ps1
-   ```
-
-   如需指定设备序列号或强制覆盖手机上已有配置：
+1. 连接手机后运行部署脚本（`-ForceConfig` 会覆盖手机上已有配置）：
 
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\tools\deploy.ps1 -Serial <DEVICE_SERIAL> -ForceConfig
+   powershell -ExecutionPolicy Bypass -File .\tools\deploy.ps1 -Serial <DEVICE_SERIAL>
    ```
 
-2. 打开手机上的 Tasker，长按底部任意项目标签 → **导入项目** → 选择 `Tasker/projects/PrivacyFlip4Tasker.prj.xml`。
-3. 点击右上角 **保存并应用** 激活 `PF_DisplayOff` 与 `PF_DisplayUnlocked`。
-
-## 自定义配置
-
-直接编辑手机上的 `/sdcard/Tasker/configs/privacyflip.conf` 即可实时生效（无需重新导入 Tasker 项目）：
-
-- `ENABLED`：`1` 启用，`0` 暂停全局锁屏/解锁动作
-- `LOCK_DELAY` / `UNLOCK_DELAY`：锁屏 / 解锁延迟（秒）
-- `EXEMPT_APPS`：逗号分隔的前台豁免包名，位于前台时跳过所有锁屏动作
-- `WIFI_EXEMPT_SSIDS`：逗号分隔的 Wi-Fi 名称，连接这些网络时锁屏不关闭 Wi-Fi（避免与基于 Wi-Fi 的回家/离家自动化冲突）
-- `MIC_DISABLE_ON_LOCK`：默认设为 `0`，避免中断后台录音、睡眠录音或取证录音
-- `NFC_AUTO_RETRY`：默认 `1`，若钱包框架在关闭后立刻重新打开 NFC，自动最多重试 3 次
+2. 在 Tasker 中长按底部任意项目标签 → **导入项目** → 选择 `Tasker/projects/PrivacyFlip4Tasker.prj.xml` → 点击右上角 **保存并应用**。
+3. 在手机上编辑 `/sdcard/Tasker/configs/privacyflip.conf` 自定义策略（如 `WIFI_EXEMPT_SSIDS`、`EXEMPT_APPS`、`MIC_DISABLE_ON_LOCK`）。锁屏延迟时间由 Tasker 变量 `%PF_LOCK_DELAY`（秒，默认 `10`）控制。
 
 ## 离线测试
 
