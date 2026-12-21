@@ -8,7 +8,7 @@
 
 - **执行环境**：Windows + Python 3 + MSYS2 `D:\msys64\usr\bin\sh.exe` + mock 命令目录（注入 `PATH`）
 - **复现命令**：`python .\tests\run_tests.py`
-- **结果汇总**：最近一次完整运行 **15/15 通过**（新增第 16 项 `test_16_pixel9_uppercase_bt_state_header` 单独运行 **1/1 通过**）
+- **结果汇总**：**19/19 通过**（含 `test_17`、`test_18`、`test_19` 新增测试及扩展后的 `test_11`）
 
 | 用例 | 执行操作 | 实际观测结果 |
 |---|---|---|
@@ -22,12 +22,15 @@
 | `test_08_tasker_native_env_overrides_skip_dumpsys` | 传入 `PF_ENV_BT_CONN=1`、`PF_ENV_CHARGING=1`、`PF_ENV_WIFI_CONN=1`、`PF_ENV_WIFI_SSID=TaskerSSID` 运行 `status` | 输出采用环境变量值，且未调用 `dumpsys connectivity` |
 | `test_09_hotspot_exempt_nfc_retry_and_active_recording` | 模拟 `ap0 - TetheredState`、NFC 首次关闭被弹回 `mState=on`、`RecordingActivityMonitor` 活跃录音 | Wi-Fi/移动数据/飞行模式均未关闭；`cmd nfc disable-nfc` 被执行 >=2 次完成重试；麦克风跳过关闭 |
 | `test_10_log_rotation_trims_file` | 预置 350 行日志文件，设置 `MAX_LOG_LINES=300` 运行 `PF_ENV_LOCKED=0 toggle` | 日志被裁剪至 <=205 行 |
-| `test_11_tasker_xml_integrity` | 用 `ElementTree` 解析 `tasker/PrivacyFlip4Tasker.prj.xml` | 首节点为 `Project`，`tv="6.7.9"`，所有 Profile 引用的 Task ID 存在，6 个 Event `599` 广播名称匹配，3 个磁贴 Action `162` 均使用 `arg0=1`，所有 Action `123` 启用 `arg8=1` |
+| `test_11_tasker_xml_integrity` | 用 `ElementTree` 解析 `tasker/PrivacyFlip4Tasker.prj.xml` | 首节点为 `Project`，`tv="6.7.9"`，`pids`/`tids` 与实际 Profile/Task 一致，含 `PF_WifiConnected`（`State 160`）与 `PF_WatchData`（`Event 2075`, `Global: mobile_data=1`）；所有 `Action 123` 均集中在 `PF_RunShell` 并同时提供 Root（`arg2=1, arg8=0`）与 Shizuku（`arg2=0, arg8=1`）分支；`PF_ApplyNative` 覆盖全部 7 个原生开关动作码且均带 `<se>false</se>` |
 | `test_12_oppo_android13_real_dumpsys_formats` | 回放 OPPO PFEM10 Android 13 真实片段（空 `sensor_privacy`、`mIsDataEnabled=[Z@f8df991`、字符串枚举 `mMode=MODE_IN_CALL`、`ducked players piids:`） | 空 `sensor_privacy` 返回 `enabled`，移动数据回退读取 `mobile_data3`，活跃通话与活跃播放正确识别，历史日志不误判 |
 | `test_13_privilege_backend_detection_and_check` | 分别模拟 `uid=0`、`uid=10123+su`、`uid=2000`、`uid=10123` 无 `su` 及 `PRIVILEGE_BACKEND=direct` | 依次输出 `root`、`root-su`、`shizuku`、`none`（`rc=1`）、`direct` |
 | `test_14_reblock_watcher_respects_ownership_and_cap` | 测试 `BY_APP_WIFI=0`/`BY_APP_NFC=1`、`REBLOCK_RUNS=5` 达上限、`KEEP_OFF_WHILE_LOCKED=0`、`unlock` 重置计数 | 仅重关 `BY_APP_NFC=1` 的 NFC，`REBLOCK_RUNS` 增至 `1`；达上限或关闭开关时不执行；`unlock` 后重置为 `0` |
 | `test_15_tile_state_and_lockscreen_toggle_guard` | 组合 `ENABLED=1/0`、有/无权限运行 `tile-state`，以及在 `--locked` 下调用 `toggle` | `tile-state` 分别返回 `active`/`unavailable`/`inactive`；锁屏时拒绝关闭 `ENABLED=1`（`rc=1`）但允许开启 `ENABLED=0`（`rc=0`） |
 | `test_16_pixel9_uppercase_bt_state_header` | 回放 Pixel 9 `Bluetooth Status:\n  State:         ON` 大写头部，运行 `status` | 正确识别 `bluetooth=enabled`（修复前漏匹配） |
+| `test_17_readback_noop_does_not_claim_ownership` | 开启 `nfc_noop` 与 `sensor_noop`（复现 ColorOS 13 退出码为 `0` 但未实际切换），执行 `lock-sensors` 与 `lock` | `BY_APP_CAMERA=0`、`BY_APP_MIC=0`、`BY_APP_NFC=0`，不再误认领所有权 |
+| `test_18_native_plan_commit_skips_shell_and_falls_back` | 先执行 `plan-lock`，模拟原生动作仅关闭 Wi-Fi（NFC 仍开启），再执行 `commit-lock`；另模拟 `plan-lock` 后被解锁打断并执行 `plan-unlock`/`commit-unlock`；最后测试 `ACTION_MODE=shell` | `plan-lock` 输出 `MODE=native` 且不触发任何写命令；`commit-lock` 跳过 `svc wifi disable` 并记 `BY_APP_WIFI=1`，NFC 回退执行 `cmd nfc disable-nfc` 并记 `BY_APP_NFC=1`；中断态解锁自动对账并恢复 Wi-Fi；`ACTION_MODE=shell` 时输出 `MODE=shell` |
+| `test_19_doctor_readonly_report_and_uninit_tasker_vars` | 预置 `WRITE_SECURE_SETTINGS: granted=false` 与原版 `enabled=3` mock 输出运行 `doctor`；再传入未初始化字面量 `PF_ENV_WIFI_SSID="%PF_WIFI_SSID"` 运行 `status` | `doctor` 输出完整诊断且无任何写命令（仅允许只读 `cmd nfc help`）；`status` 自动回退解析 `dumpsys wifi` 得到 `ssid=HomeWiFi` |
 
 ---
 
@@ -84,7 +87,22 @@
 
 ---
 
-## 四、复现说明
+## 四、OPPO PFEM10 开启「禁止权限监控」与原生优先改进复测明细
+
+- **设备信息**：OPPO `PFEM10`（Android 13 / API 33 / ColorOS 13），开发者选项已开启「禁止权限监控」
+- **执行方式**：脚本与临时状态均隔离在 `/data/local/tmp/pf4t_oppo_e2e/`，未改动 `/sdcard/Tasker/` 下已有文件，结束后通过 `trap` 恢复并额外确认蓝牙与 NFC 回到 `ON`
+
+| 序号 | 测试项 | 执行操作 | 实际观测结果 | 结论与备注 |
+|---|---|---|---|---|
+| 1 | `doctor` 授权前自检 | `sh privacyflip.sh doctor` | `SDK_INT=33`、`UID=2000`、`PRIVILEGE_BACKEND=auto (active=shizuku)`、`SU_BIN=/system/bin/su`、`DUMPSYS_CHECK=ok`、`SENSOR_PRIVACY_PROBE=header_only`、`NFC_CMD_PROBE=no_shell_impl`、`LOCATION_SETTING_READ=3`、`TASKER_WRITE_SECURE_SETTINGS=denied`、`TASKER_SETTINGS_APP=not_installed`、`LEGACY_PRIVACYFLIP_CONFLICT=WARNING_ENABLED` | **成功检出两项关键前置问题**：Tasker 尚未授予 `WRITE_SECURE_SETTINGS`，且该机上原版 `io.github.dorumrr.privacyflip` 仍处于启用状态 |
+| 2 | 授予 Tasker `WRITE_SECURE_SETTINGS` | `pm grant net.dinglisch.android.taskerm android.permission.WRITE_SECURE_SETTINGS`，再运行 `doctor` | `pm_grant_rc=0`；复查输出 `TASKER_WRITE_SECURE_SETTINGS=granted` | 正常（开启「禁止权限监控」后授权生效） |
+| 3 | Location 锁屏/解锁往返（复测此前 `SecurityException`） | `ACTION_MODE=shell`、`LOCATION_DISABLE_ON_LOCK=1`、`LOCATION_ONLY_IF_UNUSED=0` 下锁屏运行 `lock --gen 100` → `unlock --gen 101` | `loc_after_lock=0`、`BY_APP_LOCATION=1` → `loc_after_unlock=3`、`BY_APP_LOCATION=0` | 正常（此前因未开「禁止权限监控」失败，现已打通） |
+| 4 | Camera / Mic / NFC 读回校验复测 | `lock-sensors --gen 200`（启用相机与麦克风关闭）→ `lock --gen 200`（启用 NFC 关闭） | `camera=enabled` 且 **`BY_APP_CAMERA=0`**、`microphone=enabled` 且 **`BY_APP_MIC=0`**；`nfc=disabled` 且 `BY_APP_NFC=1`（见备注） | 读回校验修复生效，`sensor_privacy` 未实际切换时不再误认领所有权；NFC 因机内原版 `io.github.dorumrr.privacyflip` 监听息屏而同步关闭 |
+| 5 | 原生优先 `plan-*` / `commit-*` 流程 | `ACTION_MODE=native` 下依次运行 `plan-lock --gen 300` → `commit-lock --gen 300`（模拟原生未执行，触发 shell 回退）→ `plan-unlock --gen 301` → `commit-unlock --gen 301` | `plan-lock` 输出 `MODE=native`、`WIFI=disable`、`BT=disable`、`LOCATION=disable`；`commit-lock` 后 `wifi=disabled (BY_APP_WIFI=1)`、`location=disabled (BY_APP_LOCATION=1)`、`bluetooth=disabled (BY_APP_BT=0)`、`nfc=disabled (BY_APP_NFC=0)`；`plan-unlock` 仅输出已认领的 `WIFI=enable`、`LOCATION=enable`；`commit-unlock` 后 Wi-Fi 与 Location 恢复 `enabled` 并清零 | 正常；蓝牙与 NFC 状态受机内未冻结的原版 PrivacyFlip app 并发干扰，测试后已手动 `svc bluetooth enable` 与 `svc nfc enable` 恢复（读回均为 `ON`/`on`） |
+
+---
+
+## 五、复现说明
 
 - **复跑离线回归测试**：
   ```powershell
@@ -93,8 +111,9 @@
 - **真机快速核查**（不影响 `/sdcard/Tasker/configs/privacyflip.conf`）：
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\deploy.ps1 -Serial <DEVICE_SERIAL>
-  adb -s <DEVICE_SERIAL> shell "sh /sdcard/Tasker/scripts/privacyflip.sh check-privilege"
+  adb -s <DEVICE_SERIAL> shell "sh /sdcard/Tasker/scripts/privacyflip.sh doctor"
   adb -s <DEVICE_SERIAL> shell "sh /sdcard/Tasker/scripts/privacyflip.sh status"
   ```
-- **已知待改进项（来自 OPPO 实测）**：
-  - `cmd_lock_sensors()` 与 `cmd_lock()` 的 `NFC` 分支建议在关闭后增加状态读回校验，确认确实切换为 `disabled` 后再将 `BY_APP_*` 置为 `1`，避免在受限 ROM 上误认领所有权。
+- **已解决项（来自此前 OPPO 实测）**：
+  - `cmd_lock_sensors()`、`cmd_lock()`、`cmd_unlock()` 与 `cmd_reblock()` 已统一使用 `verify_state` 读回校验，未实际切换时不再误认领或误清零 `BY_APP_*`。
+  - 已补充 `Custom Setting`（`Global: mobile_data`）监听、`doctor` 自检、原生优先 `plan-*`/`commit-*` 流程及 Tasker `%PF_USE_ROOT` Root 模式开关。
