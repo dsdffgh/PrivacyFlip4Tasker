@@ -268,7 +268,7 @@ _assign_kv() {
             BATTERY_SAVER_DISABLE_ON_UNLOCK) BATTERY_SAVER_DISABLE_ON_UNLOCK="$_v" ;;
             BATTERY_SAVER_ONLY_IF_BY_APP) BATTERY_SAVER_ONLY_IF_BY_APP="$_v" ;;
         esac
-    else
+    elif [ "$_scope" = "state" ]; then
         case "$_k" in
             BY_APP_WIFI) BY_APP_WIFI="$_v" ;;
             BY_APP_BT) BY_APP_BT="$_v" ;;
