@@ -155,14 +155,13 @@ acquire_lock() {
 
 # Prints path to cached dumpsys output file (stdout); never stores large output in shell variables.
 cached_dumpsys() {
-    _svc="$1"
     if [ -z "$_CACHE_DIR" ]; then
         init_cache_dir || true
     fi
-    _safe=$(echo "$_svc" | tr '.' '_')
+    _safe=$(echo "$*" | tr '. ' '__')
     _file="$_CACHE_DIR/${_safe}.txt"
     if [ ! -f "$_file" ]; then
-        dumpsys "$_svc" > "$_file" 2>/dev/null || : > "$_file"
+        dumpsys "$@" > "$_file" 2>/dev/null || : > "$_file"
     fi
     echo "$_file"
 }
@@ -511,6 +510,7 @@ get_sensor_state() {
     _sid="$1"
     _f=$(cached_dumpsys sensor_privacy)
     _st=$(awk -v sid="$_sid" '
+        /SENSOR PRIVACY MANAGER STATE/ { saw_hdr=1 }
         /user_id=0([^0-9]|$)/ { inu=1; ins=0; next }
         /user_id=[0-9]+/ { inu=0; ins=0; next }
         inu && $0 ~ ("sensor=" sid "([^0-9]|$)") { ins=1; next }
@@ -523,11 +523,16 @@ get_sensor_state() {
             found=1
             exit
         }
-        END { if (found==0) exit 1 }
+        END {
+            if (found==0) {
+                if (saw_hdr) print "DEFAULT_ALLOWED"
+                else exit 1
+            }
+        }
     ' "$_f" 2>/dev/null | tr -d '\r ')
     case "$_st" in
         1) echo "disabled" ;;
-        2) echo "enabled" ;;
+        2|DEFAULT_ALLOWED) echo "enabled" ;;
         *) echo "unknown" ;;
     esac
 }
@@ -569,7 +574,7 @@ is_screen_locked() {
 }
 
 get_foreground_pkg() {
-    _f=$(cached_dumpsys activity)
+    _f=$(cached_dumpsys activity activities)
     _line=$(grep -E 'mResumedActivity|topResumedActivity' "$_f" 2>/dev/null | head -n 1)
     if [ -z "$_line" ]; then
         echo ""
@@ -696,7 +701,7 @@ is_media_playing() {
     _hit=$(awk '
         /PlaybackActivityMonitor/ { inpb = 1; inplayers = 0; next }
         inpb && /^[[:space:]]*players:/ { inplayers = 1; next }
-        inpb && inplayers && /^[[:space:]]*(events:|ducked players:|faded out players:|muted players:|banned uids:|playback listeners:)/ { inplayers = 0; inpb = 0; next }
+        inpb && inplayers && /^[[:space:]]*(events:|ducked players|faded out players|muted player|banned uids:|playback listeners:)/ { inplayers = 0; inpb = 0; next }
         inpb && inplayers && /state:started/ { found = 1; print; exit }
         /isMusicActive=true/ { found = 1; print; exit }
         END { if (found==0) exit 1 }
@@ -707,7 +712,7 @@ is_media_playing() {
 # Parse ONLY current audio mode owner and active RecordingActivityMonitor section (ignore historical events: log).
 is_mic_in_use() {
     _f=$(cached_dumpsys audio)
-    if grep -Eiq 'mAudioModeOwner:.*mMode=[23]|^mode=MODE_IN_CALL|^mode=MODE_IN_COMMUNICATION|^mode:MODE_IN_CALL|^mode:MODE_IN_COMMUNICATION' "$_f" 2>/dev/null; then
+    if grep -Eiq 'mAudioModeOwner:.*mMode=(2|3|MODE_IN_CALL|MODE_IN_COMMUNICATION)|^mode=MODE_IN_CALL|^mode=MODE_IN_COMMUNICATION|^mode:MODE_IN_CALL|^mode:MODE_IN_COMMUNICATION' "$_f" 2>/dev/null; then
         return 0
     fi
     _rec=$(awk '
