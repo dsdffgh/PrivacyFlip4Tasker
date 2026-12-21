@@ -15,6 +15,7 @@ PF_ENV_CHARGING="${PF_ENV_CHARGING:-}"
 PF_ENV_WIFI_SSID="${PF_ENV_WIFI_SSID:-}"
 PF_ENV_WIFI_CONN="${PF_ENV_WIFI_CONN:-}"
 PF_ENV_GEN="${PF_ENV_GEN:-}"
+PF_ENV_LOCKED="${PF_ENV_LOCKED:-}"
 
 # ---------- Defaults (match config/privacyflip.conf.example) ----------
 ENABLED=1
@@ -1493,6 +1494,15 @@ cmd_reblock() {
 }
 
 cmd_toggle() {
+    # Guard against turning protection OFF while locked (matches upstream TileTurnOffNeedsUnlock).
+    if [ "$ENABLED" = "1" ]; then
+        if [ "$PF_ENV_LOCKED" = "1" ] || { [ "$PF_ENV_LOCKED" != "0" ] && is_screen_locked; }; then
+            echo "PrivacyFlip: LOCKED (unlock to disable)"
+            log_msg "INFO" "toggle blocked: cannot disable while screen is locked"
+            return 1
+        fi
+    fi
+
     ensure_parent_dir "$PF_CONF"
     if [ ! -f "$PF_CONF" ]; then
         echo "ENABLED=0" > "$PF_CONF"
@@ -1517,6 +1527,16 @@ cmd_toggle() {
     fi
     log_msg "INFO" "toggle: ENABLED=$_new"
     echo "PrivacyFlip: $_label"
+}
+
+cmd_tile_state() {
+    if [ "$ENABLED" != "1" ]; then
+        echo "inactive"
+    elif has_privilege; then
+        echo "active"
+    else
+        echo "unavailable"
+    fi
 }
 
 cmd_status() {
@@ -1574,6 +1594,10 @@ while [ $# -gt 0 ]; do
             PF_ENV_GEN="${2:-}"
             shift 2 2>/dev/null || shift
             ;;
+        --locked)
+            PF_ENV_LOCKED="1"
+            shift
+            ;;
         *)
             shift
             ;;
@@ -1587,10 +1611,11 @@ case "$_cmd" in
     unlock) cmd_unlock ;;
     reblock) cmd_reblock ;;
     toggle) cmd_toggle ;;
+    tile-state) cmd_tile_state ;;
     status) cmd_status ;;
     check-privilege) cmd_check_privilege ;;
     *)
-        echo "Usage: $0 {lock-sensors|lock|unlock|reblock|toggle|status|check-privilege} [--gen <N>]" >&2
+        echo "Usage: $0 {lock-sensors|lock|unlock|reblock|toggle|tile-state|status|check-privilege} [--gen <N>] [--locked]" >&2
         exit 2
         ;;
 esac
