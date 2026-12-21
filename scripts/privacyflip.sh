@@ -1025,6 +1025,9 @@ cmd_lock() {
         return 0
     fi
 
+    # Fresh lock cycle resets the reblock counter
+    REBLOCK_RUNS=0
+
     _hotspot=0
     if is_hotspot_active; then
         _hotspot=1
@@ -1200,6 +1203,7 @@ cmd_unlock() {
 
     acquire_lock || return 1
     load_state
+    REBLOCK_RUNS=0
 
     # Restore sensors immediately
     if [ "$CAMERA_ENABLE_ON_UNLOCK" = "1" ]; then
@@ -1364,6 +1368,130 @@ cmd_unlock() {
     save_state
 }
 
+cmd_reblock() {
+    if [ "$ENABLED" != "1" ]; then
+        log_msg "INFO" "reblock skipped: global ENABLED=0"
+        return 0
+    fi
+    if [ "$KEEP_OFF_WHILE_LOCKED" != "1" ]; then
+        log_msg "INFO" "reblock skipped: KEEP_OFF_WHILE_LOCKED=0"
+        return 0
+    fi
+    acquire_lock || return 1
+    load_state
+    if is_superseded; then
+        return 0
+    fi
+    if ! is_screen_locked; then
+        log_msg "INFO" "reblock skipped: screen is not locked"
+        return 0
+    fi
+    _runs="$REBLOCK_RUNS"
+    case "$_runs" in
+        ''|*[!0-9]*) _runs=0 ;;
+    esac
+    _cap="$MAX_REBLOCKS_PER_LOCK"
+    case "$_cap" in
+        ''|*[!0-9]*) _cap=5 ;;
+    esac
+    if [ "$_runs" -ge "$_cap" ]; then
+        log_msg "INFO" "reblock skipped: reached cap ($_runs/$_cap)"
+        return 0
+    fi
+    if is_exempt_app_foreground; then
+        log_msg "INFO" "reblock skipped: exempt app in foreground"
+        return 0
+    fi
+
+    _hotspot=0
+    if is_hotspot_active; then
+        _hotspot=1
+    fi
+    _acted=0
+
+    # Re-disable only features currently owned by PrivacyFlip4Tasker (BY_APP_*=1).
+    # Camera and microphone are intentionally skipped: Android refuses sensor privacy toggles while locked.
+    if [ "$WIFI_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_WIFI" = "1" ]; then
+        if [ "$_hotspot" != "1" ] && ! is_wifi_ssid_exempt; then
+            if [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && is_wifi_connected; then
+                log_msg "INFO" "reblock Wi-Fi skipped (connected)"
+            elif [ "$(get_wifi_state)" = "enabled" ]; then
+                set_wifi disable && _acted=1 && log_msg "INFO" "reblock: Wi-Fi re-disabled"
+            fi
+        fi
+    fi
+
+    _lock_abort_if_stale && return 0
+
+    if [ "$BT_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BT" = "1" ]; then
+        if [ "$BT_ONLY_IF_UNUSED" = "1" ] && is_bt_connected; then
+            log_msg "INFO" "reblock Bluetooth skipped (connected)"
+        elif [ "$(get_bt_state)" = "enabled" ]; then
+            set_bt disable && _acted=1 && log_msg "INFO" "reblock: Bluetooth re-disabled"
+        fi
+    fi
+
+    _lock_abort_if_stale && return 0
+
+    if [ "$DATA_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_DATA" = "1" ]; then
+        if [ "$_hotspot" != "1" ]; then
+            if [ "$DATA_ONLY_IF_UNUSED" = "1" ] && is_media_playing; then
+                log_msg "INFO" "reblock Mobile Data skipped (media playing)"
+            elif [ "$(get_data_state)" = "enabled" ]; then
+                set_data disable && _acted=1 && log_msg "INFO" "reblock: Mobile Data re-disabled"
+            fi
+        fi
+    fi
+
+    _lock_abort_if_stale && return 0
+
+    if [ "$LOCATION_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_LOCATION" = "1" ]; then
+        if [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && is_location_in_use; then
+            log_msg "INFO" "reblock Location skipped (in use)"
+        elif [ "$(get_location_state)" = "enabled" ]; then
+            set_location disable && _acted=1 && log_msg "INFO" "reblock: Location re-disabled"
+        fi
+    fi
+
+    _lock_abort_if_stale && return 0
+
+    if [ "$NFC_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_NFC" = "1" ]; then
+        if [ "$(get_nfc_state)" = "enabled" ]; then
+            set_nfc disable && _acted=1 && log_msg "INFO" "reblock: NFC re-disabled"
+        fi
+    fi
+
+    _lock_abort_if_stale && return 0
+
+    if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_AIRPLANE" = "1" ]; then
+        if [ "$_hotspot" != "1" ] && [ "$(get_airplane_state)" = "disabled" ]; then
+            set_airplane enable
+            if [ "$(get_airplane_state)" = "enabled" ]; then
+                _acted=1
+                log_msg "INFO" "reblock: Airplane Mode re-enabled"
+            fi
+        fi
+    fi
+
+    _lock_abort_if_stale && return 0
+
+    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BATTERY_SAVER" = "1" ]; then
+        if ! is_charging && [ "$(get_battery_saver_state)" = "disabled" ]; then
+            set_battery_saver enable
+            if [ "$(get_battery_saver_state)" = "enabled" ]; then
+                _acted=1
+                log_msg "INFO" "reblock: Battery Saver re-enabled"
+            fi
+        fi
+    fi
+
+    if [ "$_acted" = "1" ]; then
+        REBLOCK_RUNS=$((_runs + 1))
+        log_msg "INFO" "reblock completed (run $REBLOCK_RUNS/$_cap)"
+    fi
+    save_state
+}
+
 cmd_toggle() {
     ensure_parent_dir "$PF_CONF"
     if [ ! -f "$PF_CONF" ]; then
@@ -1457,11 +1585,12 @@ case "$_cmd" in
     lock-sensors) cmd_lock_sensors ;;
     lock) cmd_lock ;;
     unlock) cmd_unlock ;;
+    reblock) cmd_reblock ;;
     toggle) cmd_toggle ;;
     status) cmd_status ;;
     check-privilege) cmd_check_privilege ;;
     *)
-        echo "Usage: $0 {lock-sensors|lock|unlock|toggle|status|check-privilege} [--gen <N>]" >&2
+        echo "Usage: $0 {lock-sensors|lock|unlock|reblock|toggle|status|check-privilege} [--gen <N>]" >&2
         exit 2
         ;;
 esac
