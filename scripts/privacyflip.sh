@@ -74,6 +74,8 @@ AIRPLANE_ONLY_IF_BY_APP=1
 BATTERY_SAVER_ENABLE_ON_LOCK=1
 BATTERY_SAVER_DISABLE_ON_UNLOCK=1
 BATTERY_SAVER_ONLY_IF_BY_APP=1
+BATTERY_SAVER_EXEMPT_APPS="com.ollix.fogofworld"
+BATTERY_SAVER_PAUSE_ALL_APPS=1
 
 # Ownership state flags (1 = changed by PrivacyFlip4Tasker on lock)
 BY_APP_WIFI=0
@@ -85,6 +87,8 @@ BY_APP_CAMERA=0
 BY_APP_MIC=0
 BY_APP_AIRPLANE=0
 BY_APP_BATTERY_SAVER=0
+BY_APP_BS_CONSTANTS=0
+ORIG_BS_CONSTANTS=""
 REBLOCK_RUNS=0
 
 # Internal runtime state
@@ -267,6 +271,8 @@ _assign_kv() {
             BATTERY_SAVER_ENABLE_ON_LOCK) BATTERY_SAVER_ENABLE_ON_LOCK="$_v" ;;
             BATTERY_SAVER_DISABLE_ON_UNLOCK) BATTERY_SAVER_DISABLE_ON_UNLOCK="$_v" ;;
             BATTERY_SAVER_ONLY_IF_BY_APP) BATTERY_SAVER_ONLY_IF_BY_APP="$_v" ;;
+            BATTERY_SAVER_EXEMPT_APPS) BATTERY_SAVER_EXEMPT_APPS="$_v" ;;
+            BATTERY_SAVER_PAUSE_ALL_APPS) BATTERY_SAVER_PAUSE_ALL_APPS="$_v" ;;
         esac
     elif [ "$_scope" = "state" ]; then
         case "$_k" in
@@ -279,6 +285,8 @@ _assign_kv() {
             BY_APP_MIC) BY_APP_MIC="$_v" ;;
             BY_APP_AIRPLANE) BY_APP_AIRPLANE="$_v" ;;
             BY_APP_BATTERY_SAVER) BY_APP_BATTERY_SAVER="$_v" ;;
+            BY_APP_BS_CONSTANTS) BY_APP_BS_CONSTANTS="$_v" ;;
+            ORIG_BS_CONSTANTS) ORIG_BS_CONSTANTS="$_v" ;;
             REBLOCK_RUNS) REBLOCK_RUNS="$_v" ;;
         esac
     elif [ "$_scope" = "pending" ]; then
@@ -416,6 +424,8 @@ BY_APP_CAMERA=$BY_APP_CAMERA
 BY_APP_MIC=$BY_APP_MIC
 BY_APP_AIRPLANE=$BY_APP_AIRPLANE
 BY_APP_BATTERY_SAVER=$BY_APP_BATTERY_SAVER
+BY_APP_BS_CONSTANTS=$BY_APP_BS_CONSTANTS
+ORIG_BS_CONSTANTS=$ORIG_BS_CONSTANTS
 REBLOCK_RUNS=$REBLOCK_RUNS
 EOF
     mv -f "$_tmp" "$PF_STATE"
@@ -938,6 +948,126 @@ is_charging() {
     return 1
 }
 
+# Returns 0 if any package in BATTERY_SAVER_EXEMPT_APPS is in foreground OR running an active foreground service.
+is_bs_exempt_app_running() {
+    [ -z "$BATTERY_SAVER_EXEMPT_APPS" ] && return 1
+    _fg=$(get_foreground_pkg || true)
+    if [ -n "$_fg" ] && csv_contains "$BATTERY_SAVER_EXEMPT_APPS" "$_fg"; then
+        log_msg "INFO" "Battery Saver exempt foreground app active: $_fg"
+        return 0
+    fi
+    _sf=$(cached_dumpsys activity services)
+    _old_ifs="$IFS"
+    set -f
+    IFS=','
+    for _pkg in $BATTERY_SAVER_EXEMPT_APPS; do
+        _pkg="${_pkg#"${_pkg%%[![:space:]]*}"}"
+        _pkg="${_pkg%"${_pkg##*[![:space:]]}"}"
+        [ -z "$_pkg" ] && continue
+        if awk -v target="$_pkg" '
+            /ServiceRecord\{/ {
+                in_target = (index($0, " " target "/") > 0)
+                next
+            }
+            /^  \* / {
+                in_target = 0
+                next
+            }
+            in_target && /isForeground=true/ {
+                found = 1
+                exit
+            }
+            END { if (found == 0) exit 1 }
+        ' "$_sf" 2>/dev/null; then
+            IFS="$_old_ifs"
+            set +f
+            log_msg "INFO" "Battery Saver exempt foreground service active: $_pkg"
+            return 0
+        fi
+    done
+    IFS="$_old_ifs"
+    set +f
+    return 1
+}
+
+# Merge key=val pairs into existing battery_saver_constants without dropping OEM keys.
+merge_bs_constants() {
+    _existing="$1"
+    _overrides="$2"
+    [ "$_existing" = "null" ] && _existing=""
+    awk -v ex="$_existing" -v ov="$_overrides" '
+        BEGIN {
+            no = split(ov, ova, ",")
+            for (i = 1; i <= no; i++) {
+                if (ova[i] == "") continue
+                p = index(ova[i], "=")
+                if (p > 0) {
+                    k = substr(ova[i], 1, p - 1)
+                    ovk[k] = 1
+                }
+            }
+            out = ""
+            if (ex != "") {
+                ne = split(ex, exa, ",")
+                for (i = 1; i <= ne; i++) {
+                    item = exa[i]
+                    gsub(/^[ \t\r]+|[ \t\r]+$/, "", item)
+                    if (item == "") continue
+                    p = index(item, "=")
+                    k = (p > 0) ? substr(item, 1, p - 1) : item
+                    if (!(k in ovk)) {
+                        out = (out == "") ? item : (out "," item)
+                    }
+                }
+            }
+            for (i = 1; i <= no; i++) {
+                item = ova[i]
+                gsub(/^[ \t\r]+|[ \t\r]+$/, "", item)
+                if (item == "") continue
+                out = (out == "") ? item : (out "," item)
+            }
+            print out
+        }
+    '
+}
+
+apply_bs_pause_policy() {
+    _cur=$(settings get global battery_saver_constants 2>/dev/null | tr -d '\r')
+    if [ "$BY_APP_BS_CONSTANTS" != "1" ]; then
+        if [ -z "$_cur" ] || [ "$_cur" = "null" ]; then
+            ORIG_BS_CONSTANTS="__NULL__"
+        else
+            ORIG_BS_CONSTANTS="$_cur"
+        fi
+    fi
+    if [ "$BATTERY_SAVER_PAUSE_ALL_APPS" = "0" ]; then
+        _ovr="force_all_apps_standby=false,force_background_check=false,enable_firewall=false"
+    else
+        _ovr="force_all_apps_standby=true,force_background_check=true"
+    fi
+    _merged=$(merge_bs_constants "$_cur" "$_ovr")
+    if run_priv settings put global battery_saver_constants "$_merged" >/dev/null 2>&1; then
+        BY_APP_BS_CONSTANTS=1
+        log_msg "INFO" "Applied battery_saver_constants (pause_all=$BATTERY_SAVER_PAUSE_ALL_APPS): $_merged"
+        return 0
+    fi
+    log_msg "WARN" "Failed to apply battery_saver_constants"
+    return 1
+}
+
+restore_bs_pause_policy() {
+    [ "$BY_APP_BS_CONSTANTS" = "1" ] || return 0
+    if [ -z "$ORIG_BS_CONSTANTS" ] || [ "$ORIG_BS_CONSTANTS" = "__NULL__" ]; then
+        run_priv settings delete global battery_saver_constants >/dev/null 2>&1 || true
+        log_msg "INFO" "Restored battery_saver_constants (deleted)"
+    else
+        run_priv settings put global battery_saver_constants "$ORIG_BS_CONSTANTS" >/dev/null 2>&1 || true
+        log_msg "INFO" "Restored battery_saver_constants to original value"
+    fi
+    BY_APP_BS_CONSTANTS=0
+    ORIG_BS_CONSTANTS=""
+}
+
 # ---------- Toggle executors ----------
 set_wifi() {
     if [ "$1" = "enable" ]; then
@@ -1299,14 +1429,18 @@ cmd_lock() {
     if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ]; then
         if is_charging; then
             log_msg "INFO" "Battery Saver skipped (device is charging)"
+        elif is_bs_exempt_app_running; then
+            log_msg "INFO" "Battery Saver skipped (exempt app running)"
         else
             _bvs=$(get_battery_saver_state)
             if [ "$_bvs" = "disabled" ]; then
+                apply_bs_pause_policy || true
                 set_battery_saver enable
                 if verify_state "get_battery_saver_state" "enabled" 3 0.3 "power"; then
                     BY_APP_BATTERY_SAVER=1
                     log_msg "INFO" "Battery Saver enabled on lock"
                 else
+                    restore_bs_pause_policy
                     log_msg "WARN" "Battery Saver did not read back as enabled; ownership not claimed"
                 fi
             else
@@ -1436,11 +1570,13 @@ cmd_unlock() {
             _bvs=$(get_battery_saver_state)
             if [ "$_bvs" = "disabled" ]; then
                 BY_APP_BATTERY_SAVER=0
+                restore_bs_pause_policy
                 log_msg "INFO" "Battery Saver already disabled on unlock"
             else
                 set_battery_saver disable
                 if verify_state "get_battery_saver_state" "disabled" 3 0.3 "power"; then
                     BY_APP_BATTERY_SAVER=0
+                    restore_bs_pause_policy
                     log_msg "INFO" "Battery Saver disabled on unlock"
                 else
                     log_msg "WARN" "Battery Saver disable failed on unlock; keeping ownership"
@@ -1449,6 +1585,9 @@ cmd_unlock() {
         else
             log_msg "INFO" "Battery Saver left on (not enabled by PrivacyFlip)"
         fi
+    fi
+    if [ "$BY_APP_BS_CONSTANTS" = "1" ] && [ "$(get_battery_saver_state)" = "disabled" ]; then
+        restore_bs_pause_policy
     fi
 
     # Regular radios & services
@@ -1687,11 +1826,14 @@ cmd_reblock() {
     _lock_abort_if_stale && return 0
 
     if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BATTERY_SAVER" = "1" ]; then
-        if ! is_charging && [ "$(get_battery_saver_state)" = "disabled" ]; then
+        if ! is_charging && ! is_bs_exempt_app_running && [ "$(get_battery_saver_state)" = "disabled" ]; then
+            apply_bs_pause_policy || true
             set_battery_saver enable
             if verify_state "get_battery_saver_state" "enabled" 3 0.3 "power"; then
                 _acted=1
                 log_msg "INFO" "reblock: Battery Saver re-enabled"
+            else
+                restore_bs_pause_policy
             fi
         fi
     fi
@@ -1761,8 +1903,12 @@ cmd_plan_lock() {
     if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ]; then
         [ "$(get_airplane_state)" = "disabled" ] && _append_item "AIRPLANE=enable"
     fi
-    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && ! is_charging; then
-        [ "$(get_battery_saver_state)" = "disabled" ] && _append_item "BATTERY_SAVER=enable"
+    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && ! is_charging && ! is_bs_exempt_app_running; then
+        if [ "$(get_battery_saver_state)" = "disabled" ]; then
+            apply_bs_pause_policy || true
+            _append_item "BATTERY_SAVER=enable"
+            save_state
+        fi
     fi
 
     save_pending "lock" "$_LOCK_GEN" "$_plan_items"
@@ -1869,11 +2015,13 @@ _commit_one_lock_item() {
                 BY_APP_BATTERY_SAVER=1
                 log_msg "INFO" "Battery Saver enabled via Tasker native action"
             else
+                apply_bs_pause_policy || true
                 set_battery_saver enable
                 if verify_state "get_battery_saver_state" "enabled" 3 0.3 "power"; then
                     BY_APP_BATTERY_SAVER=1
                     log_msg "INFO" "Battery Saver enabled via shell fallback"
                 else
+                    restore_bs_pause_policy
                     log_msg "WARN" "Battery Saver did not read back as enabled; ownership not claimed"
                 fi
             fi
@@ -2027,8 +2175,12 @@ cmd_plan_reblock() {
     if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_AIRPLANE" = "1" ] && [ "$_hotspot" != "1" ]; then
         [ "$(get_airplane_state)" = "disabled" ] && _append_item "AIRPLANE=enable"
     fi
-    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BATTERY_SAVER" = "1" ] && ! is_charging; then
-        [ "$(get_battery_saver_state)" = "disabled" ] && _append_item "BATTERY_SAVER=enable"
+    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BATTERY_SAVER" = "1" ] && ! is_charging && ! is_bs_exempt_app_running; then
+        if [ "$(get_battery_saver_state)" = "disabled" ]; then
+            apply_bs_pause_policy || true
+            _append_item "BATTERY_SAVER=enable"
+            save_state
+        fi
     fi
 
     save_pending "reblock" "$_LOCK_GEN" "$_plan_items"
@@ -2127,8 +2279,13 @@ cmd_commit_reblock() {
                 if [ "$(get_battery_saver_state)" = "enabled" ]; then
                     _acted=1; log_msg "INFO" "reblock: Battery Saver re-enabled via native action"
                 else
+                    apply_bs_pause_policy || true
                     set_battery_saver enable
-                    verify_state "get_battery_saver_state" "enabled" 3 0.3 "power" && _acted=1 && log_msg "INFO" "reblock: Battery Saver re-enabled via shell fallback"
+                    if verify_state "get_battery_saver_state" "enabled" 3 0.3 "power"; then
+                        _acted=1; log_msg "INFO" "reblock: Battery Saver re-enabled via shell fallback"
+                    else
+                        restore_bs_pause_policy
+                    fi
                 fi
                 ;;
         esac
@@ -2302,6 +2459,8 @@ cmd_status() {
     is_mic_in_use && _mic_use="yes"
     _chg="no"
     is_charging && _chg="yes"
+    _bs_ex="no"
+    is_bs_exempt_app_running && _bs_ex="yes"
     _fg=$(get_foreground_pkg || true)
 
     cat <<EOF
@@ -2312,6 +2471,7 @@ LOCK_DELAY=$LOCK_DELAY
 UNLOCK_DELAY=$UNLOCK_DELAY
 RESTORE_ONLY_IF_BY_APP=$RESTORE_ONLY_IF_BY_APP
 KEEP_OFF_WHILE_LOCKED=$KEEP_OFF_WHILE_LOCKED (runs=$REBLOCK_RUNS/$MAX_REBLOCKS_PER_LOCK)
+BATTERY_SAVER_PAUSE_ALL_APPS=$BATTERY_SAVER_PAUSE_ALL_APPS
 wifi=$(get_wifi_state) (connected=$_wifi_conn, ssid=${_ssid:-none}, exempt=$_ssid_exempt)
 bluetooth=$(get_bt_state) (connected=$_bt_conn)
 mobile_data=$(get_data_state) (media_playing=$_media)
@@ -2320,7 +2480,7 @@ nfc=$(get_nfc_state)
 camera=$(get_sensor_state 2)
 microphone=$(get_sensor_state 1) (in_use=$_mic_use)
 airplane_mode=$(get_airplane_state)
-battery_saver=$(get_battery_saver_state) (charging=$_chg)
+battery_saver=$(get_battery_saver_state) (charging=$_chg, bs_exempt_running=$_bs_ex)
 hotspot_active=$_hotspot
 foreground_pkg=${_fg:-none}
 by_app=wifi:$BY_APP_WIFI,bt:$BY_APP_BT,data:$BY_APP_DATA,loc:$BY_APP_LOCATION,nfc:$BY_APP_NFC,cam:$BY_APP_CAMERA,mic:$BY_APP_MIC,air:$BY_APP_AIRPLANE,bs:$BY_APP_BATTERY_SAVER
