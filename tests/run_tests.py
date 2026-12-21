@@ -84,7 +84,7 @@ fi
 ''')
         self._mk_mock("dumpsys", f'''
 svc="$1"
-echo "$svc" >> "{dlog}"
+echo "$*" >> "{dlog}"
 case "$svc" in
     wifi) cat "{sd}/dumpsys_wifi" 2>/dev/null ;;
     bluetooth_manager) cat "{sd}/dumpsys_bt" 2>/dev/null ;;
@@ -93,7 +93,13 @@ case "$svc" in
     sensor_privacy) cat "{sd}/dumpsys_sensor" 2>/dev/null ;;
     power) cat "{sd}/dumpsys_power" 2>/dev/null ;;
     window) cat "{sd}/dumpsys_window" 2>/dev/null ;;
-    activity) cat "{sd}/dumpsys_activity" 2>/dev/null ;;
+    activity)
+        if [ "$2" = "services" ]; then
+            cat "{sd}/dumpsys_activity_services" 2>/dev/null || true
+        else
+            cat "{sd}/dumpsys_activity" 2>/dev/null
+        fi
+        ;;
     tethering) cat "{sd}/dumpsys_tethering" 2>/dev/null ;;
     connectivity) cat "{sd}/dumpsys_connectivity" 2>/dev/null ;;
     appops) cat "{sd}/dumpsys_appops" 2>/dev/null ;;
@@ -537,6 +543,16 @@ fi
                 self.assertEqual(act.findtext("se"), "false", f"Missing <se>false</se> on code {c}")
         self.assertEqual(found_native, native_codes)
 
+        # PF_Settings interactive menu must use List Dialog (378) and Input Dialog (360) with <se>false</se>
+        pf_settings = tasks_by_name["PF_Settings"]
+        self.assertEqual(pf_settings.findtext("id"), "519")
+        dialog_378 = pf_settings.findall(".//Action[code='378']")
+        dialog_360 = pf_settings.findall(".//Action[code='360']")
+        self.assertGreaterEqual(len(dialog_378), 2)
+        self.assertGreaterEqual(len(dialog_360), 2)
+        for d in dialog_378 + dialog_360:
+            self.assertEqual(d.findtext("se"), "false", f"Missing <se>false</se> on dialog code {d.findtext('code')}")
+
     def test_12_oppo_android13_real_dumpsys_formats(self):
         # Empty sensor_privacy (header only, never toggled) -> default allowed (enabled)
         (self.state_dir / "dumpsys_sensor").write_text(
@@ -741,7 +757,12 @@ fi
         self.assertIn("WIFI=disable", rp.stdout)
         self.assertIn("NFC=disable", rp.stdout)
         self.assertIn("BATTERY_SAVER=enable", rp.stdout)
-        self.assertEqual(self.read_calls().strip(), "")
+        # No radio/power toggles may run during plan-lock (only battery_saver_constants prep is allowed)
+        mutating_toggles = [
+            ln for ln in self.read_calls().splitlines()
+            if ln.strip() and not ln.strip().startswith("settings put global battery_saver_constants")
+        ]
+        self.assertEqual(mutating_toggles, [], f"Unexpected toggles during plan-lock: {mutating_toggles}")
 
         # 2) Simulate Tasker native succeeding on Wi-Fi only; NFC still enabled
         (self.state_dir / "dumpsys_wifi").write_text("Wi-Fi is disabled\n", encoding="utf-8")
@@ -807,6 +828,152 @@ fi
         )
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn("ssid=HomeWiFi", r2.stdout)
+
+    def test_20_unlock_restores_residual_owned_when_disabled(self):
+        # Lock while ENABLED=1: BT already OFF (unowned), NFC ON -> owned, BS OFF -> owned
+        (self.state_dir / "dumpsys_bt").write_text("  state: OFF\n", encoding="utf-8")
+        self.write_conf(
+            "ENABLED=1\n"
+            "ACTION_MODE=shell\n"
+            "BT_DISABLE_ON_LOCK=1\nBT_ENABLE_ON_UNLOCK=1\n"
+            "NFC_DISABLE_ON_LOCK=1\nNFC_ENABLE_ON_UNLOCK=1\nNFC_AUTO_RETRY=0\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\nBATTERY_SAVER_DISABLE_ON_UNLOCK=1\n"
+            "BATTERY_SAVER_ONLY_IF_BY_APP=1\n"
+            "RESTORE_ONLY_IF_BY_APP=1\n"
+        )
+        r_lock = self.run_script("lock")
+        self.assertEqual(r_lock.returncode, 0, r_lock.stderr)
+        st = self.pf_state_path.read_text(encoding="utf-8")
+        self.assertIn("BY_APP_BT=0", st)
+        self.assertIn("BY_APP_NFC=1", st)
+        self.assertIn("BY_APP_BATTERY_SAVER=1", st)
+
+        # Turn global ENABLED=0 and RESTORE_ONLY_IF_BY_APP=0 -> unlock must STILL restore ONLY owned items
+        self.write_conf(
+            "ENABLED=0\n"
+            "ACTION_MODE=native\n"
+            "BT_ENABLE_ON_UNLOCK=1\n"
+            "NFC_ENABLE_ON_UNLOCK=1\nNFC_AUTO_RETRY=0\n"
+            "BATTERY_SAVER_DISABLE_ON_UNLOCK=1\n"
+            "BATTERY_SAVER_ONLY_IF_BY_APP=0\n"
+            "RESTORE_ONLY_IF_BY_APP=0\n"
+        )
+        self.calls_log.unlink(missing_ok=True)
+        r_plan = self.run_script("plan-unlock")
+        self.assertEqual(r_plan.returncode, 0, r_plan.stderr)
+        self.assertIn("MODE=native", r_plan.stdout)
+        self.assertIn("NFC=enable", r_plan.stdout)
+        self.assertIn("BATTERY_SAVER=disable", r_plan.stdout)
+        self.assertNotIn("BT=enable", r_plan.stdout)
+
+        r_unlock = self.run_script("commit-unlock")
+        self.assertEqual(r_unlock.returncode, 0, r_unlock.stderr)
+        calls = self.read_calls()
+        self.assertIn("cmd nfc enable-nfc", calls)
+        self.assertIn("cmd power set-mode 0", calls)
+        self.assertNotIn("svc bluetooth enable", calls)
+        st2 = self.pf_state_path.read_text(encoding="utf-8")
+        self.assertIn("BY_APP_NFC=0", st2)
+        self.assertIn("BY_APP_BATTERY_SAVER=0", st2)
+
+        # Second unlock with ENABLED=0 and no residual ownership must skip
+        self.calls_log.unlink(missing_ok=True)
+        r_plan2 = self.run_script("plan-unlock")
+        self.assertEqual(r_plan2.stdout.strip(), "MODE=skip")
+        r_unlock2 = self.run_script("unlock")
+        self.assertEqual(r_unlock2.returncode, 0, r_unlock2.stderr)
+        self.assertEqual(self.read_calls().strip(), "")
+
+    def test_21_battery_saver_skips_when_exempt_app_running(self):
+        self.write_conf(
+            "ENABLED=1\n"
+            "ACTION_MODE=native\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\n"
+            "BATTERY_SAVER_EXEMPT_APPS=\"com.ollix.fogofworld\"\n"
+            "BATTERY_SAVER_PAUSE_ALL_APPS=1\n"
+        )
+        # Active foreground service for Fog of World
+        (self.state_dir / "dumpsys_activity_services").write_text(
+            "  * ServiceRecord{123 u0 com.ollix.fogofworld/.TrackingService c:com.ollix.fogofworld}\n"
+            "    isForeground=true foregroundId=1\n",
+            encoding="utf-8",
+        )
+        rs = self.run_script("status")
+        self.assertEqual(rs.returncode, 0, rs.stderr)
+        self.assertIn("bs_exempt_running=yes", rs.stdout)
+
+        rp = self.run_script("plan-lock")
+        self.assertEqual(rp.returncode, 0, rp.stderr)
+        self.assertNotIn("BATTERY_SAVER=enable", rp.stdout)
+
+        self.calls_log.unlink(missing_ok=True)
+        rl = self.run_script("lock")
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        self.assertNotIn("cmd power set-mode 1", self.read_calls())
+        self.assertIn("BY_APP_BATTERY_SAVER=0", self.pf_state_path.read_text(encoding="utf-8"))
+
+        # Without isForeground=true, Battery Saver should engage normally
+        (self.state_dir / "dumpsys_activity_services").write_text(
+            "  * ServiceRecord{123 u0 com.ollix.fogofworld/.TrackingService c:com.ollix.fogofworld}\n",
+            encoding="utf-8",
+        )
+        self.calls_log.unlink(missing_ok=True)
+        rl2 = self.run_script("lock")
+        self.assertEqual(rl2.returncode, 0, rl2.stderr)
+        self.assertIn("cmd power set-mode 1", self.read_calls())
+        self.assertIn("BY_APP_BATTERY_SAVER=1", self.pf_state_path.read_text(encoding="utf-8"))
+
+    def test_22_config_menu_action_and_set_subcommands(self):
+        self.write_conf(
+            "ENABLED=1\n"
+            "ACTION_MODE=\"native\"\n"
+            "PRIVILEGE_BACKEND=\"auto\"\n"
+            "EXEMPT_APPS=\"com.a,com.b\"\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\n"
+            "BATTERY_SAVER_PAUSE_ALL_APPS=1\n"
+            "BATTERY_SAVER_EXEMPT_APPS=\"com.ollix.fogofworld\"\n"
+        )
+        # Root menu and Exemptions submenu (multi-value preview must NOT contain embedded commas)
+        r_root = self.run_script("config-menu", "root")
+        self.assertEqual(r_root.returncode, 0, r_root.stderr)
+        self.assertIn("Battery Saver", r_root.stdout)
+        self.assertIn("Global & Mode", r_root.stdout)
+
+        r_ex = self.run_script("config-menu", "[应用豁免] Exemptions")
+        self.assertEqual(r_ex.returncode, 0, r_ex.stderr)
+        self.assertIn("com.a | com.b", r_ex.stdout)
+        self.assertEqual(len(r_ex.stdout.strip().split(",")), 4)
+
+        r_bs = self.run_script("config-menu", "[省电/暂停应用] Battery Saver")
+        self.assertEqual(r_bs.returncode, 0, r_bs.stderr)
+        self.assertIn("BATTERY_SAVER_PAUSE_ALL_APPS", r_bs.stdout)
+        self.assertIn("BATTERY_SAVER_EXEMPT_APPS", r_bs.stdout)
+
+        # Boolean toggle
+        r_t1 = self.run_script("config-action", "BATTERY_SAVER_ENABLE_ON_LOCK")
+        self.assertEqual(r_t1.stdout.strip(), "TOGGLED|BATTERY_SAVER_ENABLE_ON_LOCK=0")
+        r_t2 = self.run_script("config-action", "BATTERY_SAVER_ENABLE_ON_LOCK")
+        self.assertEqual(r_t2.stdout.strip(), "TOGGLED|BATTERY_SAVER_ENABLE_ON_LOCK=1")
+
+        # Enum toggles
+        self.assertEqual(self.run_script("config-action", "ACTION_MODE").stdout.strip(), "TOGGLED|ACTION_MODE=shell")
+        self.assertEqual(self.run_script("config-action", "PRIVILEGE_BACKEND").stdout.strip(), "TOGGLED|PRIVILEGE_BACKEND=root")
+        self.assertEqual(self.run_script("config-action", "PRIVILEGE_BACKEND").stdout.strip(), "TOGGLED|PRIVILEGE_BACKEND=shizuku")
+        self.assertEqual(self.run_script("config-action", "PRIVILEGE_BACKEND").stdout.strip(), "TOGGLED|PRIVILEGE_BACKEND=direct")
+        self.assertEqual(self.run_script("config-action", "PRIVILEGE_BACKEND").stdout.strip(), "TOGGLED|PRIVILEGE_BACKEND=auto")
+
+        # Prompt + set string
+        self.assertEqual(
+            self.run_script("config-action", "BATTERY_SAVER_EXEMPT_APPS").stdout.strip(),
+            "PROMPT|com.ollix.fogofworld",
+        )
+        r_set = self.run_script("config-set", "BATTERY_SAVER_EXEMPT_APPS", "com.ollix.fogofworld,com.urbandroid.sleep")
+        self.assertEqual(r_set.returncode, 0, r_set.stderr)
+        self.assertIn('BATTERY_SAVER_EXEMPT_APPS="com.ollix.fogofworld,com.urbandroid.sleep"', self.conf_path.read_text(encoding="utf-8"))
+
+        # Validation rejects unknown keys and non-integer LOCK_DELAY
+        self.assertEqual(self.run_script("config-set", "NO_SUCH_KEY", "1").returncode, 2)
+        self.assertEqual(self.run_script("config-set", "LOCK_DELAY", "abc").returncode, 2)
 
 
 if __name__ == "__main__":
