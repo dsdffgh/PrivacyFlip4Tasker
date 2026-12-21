@@ -61,11 +61,10 @@ python .\tests\run_tests.py
 
 ## 已测试设备与平台差异
 
-- **Pixel 9（Android 15/16，Shizuku）**：已完成部署、`status` 解析验证与 Tasker `PF_Status` 任务实机运行。
-- **OPPO PFEM10（Android 13 / ColorOS 13，ADB shell 隔离测试）**：
-  - `status` 全部 9 项状态、双卡回退（`mIsDataEnabled=[Z@...` → `mobile_data<subId>`）、空 `sensor_privacy` 默认 `enabled`、`AudioModeInfo` 字符串枚举、活跃播放器 `PlaybackActivityMonitor`、世代号 supersede 与 `BY_APP_*` 解锁保护均验证通过。
-  - 蓝牙 `svc bluetooth disable/enable` 可正常切换（状态切换有约 2 秒过渡）。
-  - **ColorOS 限制**：未开启开发者选项「禁止权限监控」时，`settings put secure location_mode` 会抛出 `WRITE_SECURE_SETTINGS` 权限拒绝；`cmd nfc` 返回 `No shell command implementation` 且 `svc nfc disable` 会被系统 `Killed`。
+完整的逐项测试操作、前置条件与观测输出见 [docs/TEST_REPORT.md](docs/TEST_REPORT.md)。
+
+- **Pixel 9（Android 16，Shizuku + Tasker 6.7.9）**：已完成部署、Tasker 11 个 Profile / 12 个 Task 加载与 `PF_Status`/`PF_SetupTile` 试跑，全部 9 项开关、豁免、世代号 supersede、锁屏防误关、`reblock` 与充电/手动状态保护均已实测通过。
+- **OPPO PFEM10（Android 13 / ColorOS 13，ADB shell 隔离测试）**：特权检测、状态读取、锁屏防误关、前台豁免、世代号 supersede、Wi-Fi、蓝牙（含 `reblock`）、移动数据、飞行模式与省电模式已实测通过；受 ColorOS 13 限制，定位（未开「禁止权限监控」）、NFC（`cmd nfc` 无实现且 `svc nfc` 被 `Killed`）与 `sensor_privacy` 无法通过 shell 切换。
 
 ## 许可协议
 
