@@ -1,15 +1,21 @@
-# PrivacyFlip4Tasker configuration template (POSIX sh compatible)
+# PrivacyFlip4Tasker configuration template (POSIX sh safe parser, CRLF-tolerant)
 # Copy to /sdcard/Tasker/configs/privacyflip.conf on your Android device.
 
 # Global master switch (1 = enabled, 0 = disabled)
 ENABLED=1
 
-# Delays in seconds
+# Default delays in seconds.
+# Note: in Tasker, PF_LOCK_DELAY controls the wait before `lock` runs (default 10s).
 LOCK_DELAY=10
 UNLOCK_DELAY=0
 
 # Debug logging to /sdcard/Tasker/log/privacyflip.log (1 = enabled, 0 = disabled)
 DEBUG_LOG=1
+# Auto-truncate log to last 200 lines when exceeding this threshold
+MAX_LOG_LINES=300
+
+# Only restore features on unlock if PrivacyFlip4Tasker actually switched them on lock (1 = yes, 0 = no)
+RESTORE_ONLY_IF_BY_APP=1
 
 # Comma-separated foreground app package names that skip all lock actions
 # Example: "com.google.android.apps.maps,com.urbandroid.sleep"
