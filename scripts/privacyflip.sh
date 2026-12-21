@@ -5,13 +5,24 @@
 PF_CONF="${PF_CONF:-/sdcard/Tasker/configs/privacyflip.conf}"
 PF_STATE="${PF_STATE:-/sdcard/Tasker/configs/privacyflip.state}"
 PF_LOG="${PF_LOG:-/sdcard/Tasker/log/privacyflip.log}"
+PF_LOCKDIR="${PF_LOCKDIR:-$(dirname "$PF_STATE")/.privacyflip.lock}"
+PF_GEN_FILE="${PF_GEN_FILE:-$(dirname "$PF_STATE")/.privacyflip.unlock_gen}"
 PF_SLEEP_CMD="${PF_SLEEP_CMD:-sleep}"
+
+# Optional Tasker native state overrides (avoid fragile dumpsys parsing when provided)
+PF_ENV_BT_CONN="${PF_ENV_BT_CONN:-}"
+PF_ENV_CHARGING="${PF_ENV_CHARGING:-}"
+PF_ENV_WIFI_SSID="${PF_ENV_WIFI_SSID:-}"
+PF_ENV_WIFI_CONN="${PF_ENV_WIFI_CONN:-}"
+PF_ENV_GEN="${PF_ENV_GEN:-}"
 
 # ---------- Defaults (match config/privacyflip.conf.example) ----------
 ENABLED=1
 LOCK_DELAY=10
 UNLOCK_DELAY=0
 DEBUG_LOG=1
+MAX_LOG_LINES=300
+RESTORE_ONLY_IF_BY_APP=1
 EXEMPT_APPS=""
 WIFI_EXEMPT_SSIDS=""
 
@@ -57,7 +68,7 @@ BATTERY_SAVER_ENABLE_ON_LOCK=1
 BATTERY_SAVER_DISABLE_ON_UNLOCK=1
 BATTERY_SAVER_ONLY_IF_BY_APP=1
 
-# State flags
+# Ownership state flags (1 = changed by PrivacyFlip4Tasker on lock)
 BY_APP_WIFI=0
 BY_APP_BT=0
 BY_APP_DATA=0
@@ -68,10 +79,111 @@ BY_APP_MIC=0
 BY_APP_AIRPLANE=0
 BY_APP_BATTERY_SAVER=0
 
+# Internal runtime state
+_CACHE_DIR=""
+_LOCK_HELD=0
+_LOCK_GEN=""
+
 # ---------- Helpers ----------
 ensure_parent_dir() {
     _dir=$(dirname "$1")
     [ -d "$_dir" ] || mkdir -p "$_dir" 2>/dev/null || true
+}
+
+init_cache_dir() {
+    _base="${TMPDIR:-/data/local/tmp}"
+    _try="${_base}/pf4t.$$"
+    if mkdir -p "$_try" 2>/dev/null; then
+        _CACHE_DIR="$_try"
+        return 0
+    fi
+    _fallback="$(dirname "$PF_STATE")/.pf4t_cache.$$"
+    if mkdir -p "$_fallback" 2>/dev/null; then
+        _CACHE_DIR="$_fallback"
+        return 0
+    fi
+    _CACHE_DIR=""
+    return 1
+}
+
+release_lock() {
+    if [ "$_LOCK_HELD" = "1" ] && [ -d "$PF_LOCKDIR" ]; then
+        rm -f "$PF_LOCKDIR/pid" "$PF_LOCKDIR/ts" 2>/dev/null || true
+        rmdir "$PF_LOCKDIR" 2>/dev/null || true
+    fi
+    _LOCK_HELD=0
+}
+
+cleanup() {
+    release_lock
+    if [ -n "$_CACHE_DIR" ] && [ -d "$_CACHE_DIR" ]; then
+        rm -rf "$_CACHE_DIR" 2>/dev/null || true
+    fi
+}
+
+trap cleanup EXIT INT TERM
+
+acquire_lock() {
+    ensure_parent_dir "$PF_LOCKDIR"
+    _tries=0
+    while [ "$_tries" -lt 10 ]; do
+        if mkdir "$PF_LOCKDIR" 2>/dev/null; then
+            echo "$$" > "$PF_LOCKDIR/pid" 2>/dev/null || true
+            date +%s > "$PF_LOCKDIR/ts" 2>/dev/null || true
+            _LOCK_HELD=1
+            return 0
+        fi
+        # Reclaim stale lock older than 60s
+        if [ -f "$PF_LOCKDIR/ts" ]; then
+            _now=$(date +%s 2>/dev/null || echo 0)
+            _lts=$(tr -d '\r ' < "$PF_LOCKDIR/ts" 2>/dev/null || echo 0)
+            case "$_lts" in
+                ''|*[!0-9]*) _lts=0 ;;
+            esac
+            if [ "$_now" -gt 0 ] && [ "$_lts" -gt 0 ] && [ $((_now - _lts)) -gt 60 ]; then
+                rm -f "$PF_LOCKDIR/pid" "$PF_LOCKDIR/ts" 2>/dev/null || true
+                rmdir "$PF_LOCKDIR" 2>/dev/null || true
+                continue
+            fi
+        fi
+        "$PF_SLEEP_CMD" 0.2 2>/dev/null || sleep 1
+        _tries=$((_tries + 1))
+    done
+    log_msg "WARN" "Could not acquire lock $PF_LOCKDIR after 10 attempts"
+    return 1
+}
+
+# Prints path to cached dumpsys output file (stdout); never stores large output in shell variables.
+cached_dumpsys() {
+    _svc="$1"
+    if [ -z "$_CACHE_DIR" ]; then
+        init_cache_dir || true
+    fi
+    _safe=$(echo "$_svc" | tr '.' '_')
+    _file="$_CACHE_DIR/${_safe}.txt"
+    if [ ! -f "$_file" ]; then
+        dumpsys "$_svc" > "$_file" 2>/dev/null || : > "$_file"
+    fi
+    echo "$_file"
+}
+
+trim_log() {
+    [ -f "$PF_LOG" ] || return 0
+    _max="$MAX_LOG_LINES"
+    case "$_max" in
+        ''|*[!0-9]*) _max=300 ;;
+    esac
+    [ "$_max" -lt 10 ] && _max=10
+    _lines=$(wc -l < "$PF_LOG" 2>/dev/null | tr -d '\r ' || echo 0)
+    case "$_lines" in
+        ''|*[!0-9]*) _lines=0 ;;
+    esac
+    if [ "$_lines" -gt "$_max" ]; then
+        _keep=200
+        [ "$_keep" -ge "$_max" ] && _keep=$((_max / 2))
+        _tmp="${PF_LOG}.tmp.$$"
+        tail -n "$_keep" "$PF_LOG" > "$_tmp" 2>/dev/null && mv -f "$_tmp" "$PF_LOG" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+    fi
 }
 
 log_msg() {
@@ -81,27 +193,119 @@ log_msg() {
     if [ "$DEBUG_LOG" = "1" ] || [ "$_level" = "ERR" ]; then
         ensure_parent_dir "$PF_LOG"
         _ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "0000-00-00 00:00:00")
-        printf '%s [%s] %s\n' "$_ts" "$_level" "$_msg" >> "$PF_LOG" 2>/dev/null || true
+        echo "$_ts [$_level] $_msg" >> "$PF_LOG" 2>/dev/null || true
+        trim_log
     fi
+}
+
+# Safe KEY=VALUE parser: handles Windows CRLF, comments, quotes, no code execution.
+_strip_quotes() {
+    _v="$1"
+    case "$_v" in
+        \"*\") _v="${_v#\"}"; _v="${_v%\"}" ;;
+        \'*\') _v="${_v#\'}"; _v="${_v%\'}" ;;
+    esac
+    echo "$_v"
+}
+
+_assign_kv() {
+    _scope="$1"
+    _k="$2"
+    _v="$3"
+    if [ "$_scope" = "conf" ]; then
+        case "$_k" in
+            ENABLED) ENABLED="$_v" ;;
+            LOCK_DELAY) LOCK_DELAY="$_v" ;;
+            UNLOCK_DELAY) UNLOCK_DELAY="$_v" ;;
+            DEBUG_LOG) DEBUG_LOG="$_v" ;;
+            MAX_LOG_LINES) MAX_LOG_LINES="$_v" ;;
+            RESTORE_ONLY_IF_BY_APP) RESTORE_ONLY_IF_BY_APP="$_v" ;;
+            EXEMPT_APPS) EXEMPT_APPS="$_v" ;;
+            WIFI_EXEMPT_SSIDS) WIFI_EXEMPT_SSIDS="$_v" ;;
+            WIFI_DISABLE_ON_LOCK) WIFI_DISABLE_ON_LOCK="$_v" ;;
+            WIFI_ENABLE_ON_UNLOCK) WIFI_ENABLE_ON_UNLOCK="$_v" ;;
+            WIFI_ONLY_IF_UNUSED) WIFI_ONLY_IF_UNUSED="$_v" ;;
+            WIFI_ONLY_IF_NOT_ENABLED) WIFI_ONLY_IF_NOT_ENABLED="$_v" ;;
+            BT_DISABLE_ON_LOCK) BT_DISABLE_ON_LOCK="$_v" ;;
+            BT_ENABLE_ON_UNLOCK) BT_ENABLE_ON_UNLOCK="$_v" ;;
+            BT_ONLY_IF_UNUSED) BT_ONLY_IF_UNUSED="$_v" ;;
+            BT_ONLY_IF_NOT_ENABLED) BT_ONLY_IF_NOT_ENABLED="$_v" ;;
+            DATA_DISABLE_ON_LOCK) DATA_DISABLE_ON_LOCK="$_v" ;;
+            DATA_ENABLE_ON_UNLOCK) DATA_ENABLE_ON_UNLOCK="$_v" ;;
+            DATA_ONLY_IF_UNUSED) DATA_ONLY_IF_UNUSED="$_v" ;;
+            DATA_ONLY_IF_NOT_ENABLED) DATA_ONLY_IF_NOT_ENABLED="$_v" ;;
+            LOCATION_DISABLE_ON_LOCK) LOCATION_DISABLE_ON_LOCK="$_v" ;;
+            LOCATION_ENABLE_ON_UNLOCK) LOCATION_ENABLE_ON_UNLOCK="$_v" ;;
+            LOCATION_ONLY_IF_UNUSED) LOCATION_ONLY_IF_UNUSED="$_v" ;;
+            LOCATION_ONLY_IF_NOT_ENABLED) LOCATION_ONLY_IF_NOT_ENABLED="$_v" ;;
+            NFC_DISABLE_ON_LOCK) NFC_DISABLE_ON_LOCK="$_v" ;;
+            NFC_ENABLE_ON_UNLOCK) NFC_ENABLE_ON_UNLOCK="$_v" ;;
+            NFC_AUTO_RETRY) NFC_AUTO_RETRY="$_v" ;;
+            NFC_ONLY_IF_NOT_ENABLED) NFC_ONLY_IF_NOT_ENABLED="$_v" ;;
+            CAMERA_DISABLE_ON_LOCK) CAMERA_DISABLE_ON_LOCK="$_v" ;;
+            CAMERA_ENABLE_ON_UNLOCK) CAMERA_ENABLE_ON_UNLOCK="$_v" ;;
+            CAMERA_ONLY_IF_NOT_ENABLED) CAMERA_ONLY_IF_NOT_ENABLED="$_v" ;;
+            MIC_DISABLE_ON_LOCK) MIC_DISABLE_ON_LOCK="$_v" ;;
+            MIC_ENABLE_ON_UNLOCK) MIC_ENABLE_ON_UNLOCK="$_v" ;;
+            MIC_ONLY_IF_UNUSED) MIC_ONLY_IF_UNUSED="$_v" ;;
+            MIC_ONLY_IF_NOT_ENABLED) MIC_ONLY_IF_NOT_ENABLED="$_v" ;;
+            AIRPLANE_ENABLE_ON_LOCK) AIRPLANE_ENABLE_ON_LOCK="$_v" ;;
+            AIRPLANE_DISABLE_ON_UNLOCK) AIRPLANE_DISABLE_ON_UNLOCK="$_v" ;;
+            AIRPLANE_ONLY_IF_BY_APP) AIRPLANE_ONLY_IF_BY_APP="$_v" ;;
+            BATTERY_SAVER_ENABLE_ON_LOCK) BATTERY_SAVER_ENABLE_ON_LOCK="$_v" ;;
+            BATTERY_SAVER_DISABLE_ON_UNLOCK) BATTERY_SAVER_DISABLE_ON_UNLOCK="$_v" ;;
+            BATTERY_SAVER_ONLY_IF_BY_APP) BATTERY_SAVER_ONLY_IF_BY_APP="$_v" ;;
+        esac
+    else
+        case "$_k" in
+            BY_APP_WIFI) BY_APP_WIFI="$_v" ;;
+            BY_APP_BT) BY_APP_BT="$_v" ;;
+            BY_APP_DATA) BY_APP_DATA="$_v" ;;
+            BY_APP_LOCATION) BY_APP_LOCATION="$_v" ;;
+            BY_APP_NFC) BY_APP_NFC="$_v" ;;
+            BY_APP_CAMERA) BY_APP_CAMERA="$_v" ;;
+            BY_APP_MIC) BY_APP_MIC="$_v" ;;
+            BY_APP_AIRPLANE) BY_APP_AIRPLANE="$_v" ;;
+            BY_APP_BATTERY_SAVER) BY_APP_BATTERY_SAVER="$_v" ;;
+        esac
+    fi
+}
+
+_load_kv_file() {
+    _path="$1"
+    _scope="$2"
+    [ -f "$_path" ] || return 0
+    while IFS= read -r _raw || [ -n "$_raw" ]; do
+        _line=$(echo "$_raw" | tr -d '\r')
+        # Trim leading/trailing whitespace
+        _line="${_line#"${_line%%[![:space:]]*}"}"
+        _line="${_line%"${_line##*[![:space:]]}"}"
+        case "$_line" in
+            ''|\#*) continue ;;
+            *=*)
+                _k="${_line%%=*}"
+                _v="${_line#*=}"
+                _k="${_k%"${_k##*[![:space:]]}"}"
+                _v="${_v#"${_v%%[![:space:]]*}"}"
+                _v=$(_strip_quotes "$_v")
+                _assign_kv "$_scope" "$_k" "$_v"
+                ;;
+        esac
+    done < "$_path"
 }
 
 load_config() {
-    if [ -f "$PF_CONF" ]; then
-        # shellcheck disable=SC1090
-        . "$PF_CONF"
-    fi
+    _load_kv_file "$PF_CONF" "conf"
 }
 
 load_state() {
-    if [ -f "$PF_STATE" ]; then
-        # shellcheck disable=SC1090
-        . "$PF_STATE"
-    fi
+    _load_kv_file "$PF_STATE" "state"
 }
 
 save_state() {
     ensure_parent_dir "$PF_STATE"
-    cat > "$PF_STATE" <<EOF
+    _tmp="${PF_STATE}.tmp.$$"
+    cat > "$_tmp" <<EOF
 BY_APP_WIFI=$BY_APP_WIFI
 BY_APP_BT=$BY_APP_BT
 BY_APP_DATA=$BY_APP_DATA
@@ -112,6 +316,7 @@ BY_APP_MIC=$BY_APP_MIC
 BY_APP_AIRPLANE=$BY_APP_AIRPLANE
 BY_APP_BATTERY_SAVER=$BY_APP_BATTERY_SAVER
 EOF
+    mv -f "$_tmp" "$PF_STATE"
 }
 
 csv_contains() {
@@ -120,15 +325,19 @@ csv_contains() {
     [ -z "$_haystack" ] && return 1
     [ -z "$_needle" ] && return 1
     _old_ifs="$IFS"
+    set -f
     IFS=','
     for _item in $_haystack; do
-        _trimmed=$(printf '%s' "$_item" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        _trimmed="${_item#"${_item%%[![:space:]]*}"}"
+        _trimmed="${_trimmed%"${_trimmed##*[![:space:]]}"}"
         if [ -n "$_trimmed" ] && [ "$_trimmed" = "$_needle" ]; then
             IFS="$_old_ifs"
+            set +f
             return 0
         fi
     done
     IFS="$_old_ifs"
+    set +f
     return 1
 }
 
@@ -140,9 +349,64 @@ get_sdk_int() {
     esac
 }
 
+# ---------- Generation (supersede) helpers ----------
+record_unlock_gen() {
+    ensure_parent_dir "$PF_GEN_FILE"
+    _g="$1"
+    case "$_g" in
+        ''|*[!0-9]*)
+            _prev=$(read_unlock_gen)
+            _now=$(date +%s 2>/dev/null || echo 0)
+            if [ "$_now" -gt "$_prev" ] 2>/dev/null; then
+                _g="$_now"
+            else
+                _g=$((_prev + 1))
+            fi
+            ;;
+    esac
+    _tmp="${PF_GEN_FILE}.tmp.$$"
+    echo "$_g" > "$_tmp" && mv -f "$_tmp" "$PF_GEN_FILE"
+}
+
+read_unlock_gen() {
+    if [ -f "$PF_GEN_FILE" ]; then
+        _ug=$(tr -d '\r ' < "$PF_GEN_FILE" 2>/dev/null || echo 0)
+        case "$_ug" in
+            ''|*[!0-9]*) echo 0 ;;
+            *) echo "$_ug" ;;
+        esac
+    else
+        echo 0
+    fi
+}
+
+is_superseded() {
+    if [ -n "$_LOCK_GEN" ]; then
+        case "$_LOCK_GEN" in
+            *[!0-9]*) : ;;
+            *)
+                _ug=$(read_unlock_gen)
+                if [ "$_ug" -ge "$_LOCK_GEN" ] 2>/dev/null; then
+                    log_msg "INFO" "lock aborted: superseded by unlock gen $_ug >= lock gen $_LOCK_GEN"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    return 1
+}
+
+# Invalidate cached dumpsys for a service after mutating it
+invalidate_cache() {
+    [ -z "$_CACHE_DIR" ] && return 0
+    _safe=$(echo "$1" | tr '.' '_')
+    rm -f "$_CACHE_DIR/${_safe}.txt" 2>/dev/null || true
+}
+
 # ---------- Status readers (stdout: enabled | disabled | unknown) ----------
 get_wifi_state() {
-    _out=$(dumpsys wifi 2>/dev/null | grep 'Wi-Fi is' | head -n 1 | tr '[:upper:]' '[:lower:]')
+    _f=$(cached_dumpsys wifi)
+    _out=$(grep 'Wi-Fi is' "$_f" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]')
     case "$_out" in
         *"wi-fi is enabled"*) echo "enabled"; return 0 ;;
         *"wi-fi is disabled"*) echo "disabled"; return 0 ;;
@@ -156,8 +420,8 @@ get_wifi_state() {
 }
 
 get_bt_state() {
-    _out=$(dumpsys bluetooth_manager 2>/dev/null | grep -E '^ *(enabled|state):' | head -n 5 | tr '[:upper:]' '[:lower:]')
-    _st=$(printf '%s\n' "$_out" | sed -nE 's/.*state:[[:space:]]*([a-z_]+).*/\1/p' | head -n 1)
+    _f=$(cached_dumpsys bluetooth_manager)
+    _st=$(grep -E '^ *state:' "$_f" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*state:[[:space:]]*([a-z_]+).*/\1/p')
     if [ -n "$_st" ]; then
         case "$_st" in
             on) echo "enabled"; return 0 ;;
@@ -165,7 +429,7 @@ get_bt_state() {
             *) echo "unknown"; return 0 ;;
         esac
     fi
-    _en=$(printf '%s\n' "$_out" | sed -nE 's/.*enabled:[[:space:]]*(true|false).*/\1/p' | head -n 1)
+    _en=$(grep -E '^ *enabled:' "$_f" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*enabled:[[:space:]]*(true|false).*/\1/p')
     if [ "$_en" = "true" ]; then
         echo "enabled"; return 0
     elif [ "$_en" = "false" ]; then
@@ -180,20 +444,21 @@ get_bt_state() {
 }
 
 get_data_state() {
-    _subid=$(dumpsys telephony.registry 2>/dev/null | grep -m1 'mActiveDataSubId=' | sed 's/.*=//' | tr -d '\r ')
+    _f=$(cached_dumpsys telephony.registry)
+    _subid=$(grep -m1 'mActiveDataSubId=' "$_f" 2>/dev/null | sed 's/.*=//' | tr -d '\r ')
     _phoneid=""
     _line=""
     if [ -n "$_subid" ]; then
-        _phoneid=$(dumpsys telephony.registry 2>/dev/null | grep "phoneId=[0-9]* subId=$_subid " | sed -nE '$s/.*phoneId=([0-9]+).*/\1/p' | tr -d '\r ')
+        _phoneid=$(grep "phoneId=[0-9]* subId=$_subid " "$_f" 2>/dev/null | sed -nE '$s/.*phoneId=([0-9]+).*/\1/p' | tr -d '\r ')
     fi
     if [ -n "$_phoneid" ] && [ -n "$_subid" ]; then
-        _line=$(dumpsys telephony.registry 2>/dev/null | awk -v id="$_phoneid" -v s="$_subid" '
+        _line=$(awk -v id="$_phoneid" -v s="$_subid" '
             /^ *Phone Id=/ {
                 f = (id != "" && s ~ /^[0-9]+$/ && $0 ~ ("^ *Phone Id=" id "$"))
             }
             f && /mIsDataEnabled=/ { print; found=1; exit }
             END { if (found==0) exit 1 }
-        ' 2>/dev/null)
+        ' "$_f" 2>/dev/null)
     fi
     if [ -n "$_line" ]; then
         _val=$(echo "$_line" | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*misdataenabled=(true|false).*/\1/p')
@@ -210,7 +475,7 @@ get_data_state() {
             esac
             ;;
     esac
-    _first=$(dumpsys telephony.registry 2>/dev/null | grep -m1 'mIsDataEnabled=' | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*misdataenabled=(true|false).*/\1/p')
+    _first=$(grep -m1 'mIsDataEnabled=' "$_f" 2>/dev/null | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*misdataenabled=(true|false).*/\1/p')
     if [ "$_first" = "true" ]; then echo "enabled"; return 0; fi
     if [ "$_first" = "false" ]; then echo "disabled"; return 0; fi
     _val=$(settings get global mobile_data 2>/dev/null | tr -d '\r ')
@@ -231,7 +496,8 @@ get_location_state() {
 }
 
 get_nfc_state() {
-    _out=$(dumpsys nfc 2>/dev/null | grep 'mState=' | head -n 1 | tr '[:upper:]' '[:lower:]')
+    _f=$(cached_dumpsys nfc)
+    _out=$(grep 'mState=' "$_f" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]')
     case "$_out" in
         *"mstate=turning on"*|*"mstate=on"*) echo "enabled" ;;
         *"mstate=turning off"*|*"mstate=off"*) echo "disabled" ;;
@@ -243,7 +509,8 @@ get_nfc_state() {
 # state_type=1 means privacy ON (sensor disabled/blocked); state_type=2 means privacy OFF (sensor enabled/allowed)
 get_sensor_state() {
     _sid="$1"
-    _st=$(dumpsys sensor_privacy 2>/dev/null | awk -v sid="$_sid" '
+    _f=$(cached_dumpsys sensor_privacy)
+    _st=$(awk -v sid="$_sid" '
         /user_id=0([^0-9]|$)/ { inu=1; ins=0; next }
         /user_id=[0-9]+/ { inu=0; ins=0; next }
         inu && $0 ~ ("sensor=" sid "([^0-9]|$)") { ins=1; next }
@@ -257,7 +524,7 @@ get_sensor_state() {
             exit
         }
         END { if (found==0) exit 1 }
-    ' 2>/dev/null | tr -d '\r ')
+    ' "$_f" 2>/dev/null | tr -d '\r ')
     case "$_st" in
         1) echo "disabled" ;;
         2) echo "enabled" ;;
@@ -275,8 +542,8 @@ get_airplane_state() {
 }
 
 get_battery_saver_state() {
-    _out=$(dumpsys power 2>/dev/null | grep -A3 'Battery saver state machine:' | grep -m1 'Enabled=' | tr '[:upper:]' '[:lower:]')
-    _val=$(printf '%s\n' "$_out" | sed -nE 's/.*enabled=(true|false).*/\1/p')
+    _f=$(cached_dumpsys power)
+    _val=$(grep -A3 'Battery saver state machine:' "$_f" 2>/dev/null | grep -m1 'Enabled=' | tr '[:upper:]' '[:lower:]' | sed -nE 's/.*enabled=(true|false).*/\1/p')
     if [ "$_val" = "true" ]; then echo "enabled"; return 0; fi
     if [ "$_val" = "false" ]; then echo "disabled"; return 0; fi
     _low=$(settings get global low_power 2>/dev/null | tr -d '\r ')
@@ -289,24 +556,26 @@ get_battery_saver_state() {
 
 # ---------- Smart detection & exemption checks (0 = true, 1 = false) ----------
 is_screen_locked() {
-    _pwr=$(dumpsys power 2>/dev/null | grep -m1 'mWakefulness=')
+    _pf=$(cached_dumpsys power)
+    _pwr=$(grep -m1 'mWakefulness=' "$_pf" 2>/dev/null)
     case "$_pwr" in
         *Asleep*|*Dozing*) return 0 ;;
     esac
-    _win=$(dumpsys window 2>/dev/null | grep -E 'mDreamingLockscreen=|isStatusBarKeyguard=|mShowingLockscreen=')
-    case "$_win" in
-        *"mDreamingLockscreen=true"*|*"isStatusBarKeyguard=true"*|*"mShowingLockscreen=true"*) return 0 ;;
-    esac
+    _wf=$(cached_dumpsys window)
+    if grep -Eq 'mDreamingLockscreen=true|isStatusBarKeyguard=true|mShowingLockscreen=true' "$_wf" 2>/dev/null; then
+        return 0
+    fi
     return 1
 }
 
 get_foreground_pkg() {
-    _line=$(dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity' | head -n 1)
+    _f=$(cached_dumpsys activity)
+    _line=$(grep -E 'mResumedActivity|topResumedActivity' "$_f" 2>/dev/null | head -n 1)
     if [ -z "$_line" ]; then
         echo ""
         return 1
     fi
-    _pkg=$(printf '%s\n' "$_line" | sed -nE 's/.*[[:space:]]([A-Za-z0-9._-]+)\/[A-Za-z0-9._$-]+.*/\1/p' | head -n 1 | tr -d '\r ')
+    _pkg=$(echo "$_line" | sed -nE 's/.*[[:space:]]([A-Za-z0-9._-]+)\/[A-Za-z0-9._$-]+.*/\1/p' | head -n 1 | tr -d '\r ')
     echo "$_pkg"
     [ -n "$_pkg" ]
 }
@@ -322,16 +591,21 @@ is_exempt_app_foreground() {
 }
 
 is_hotspot_active() {
-    _out=$(dumpsys tethering 2>/dev/null | grep -A6 'Tether state:')
-    if printf '%s\n' "$_out" | grep -Eiq '(wlan[0-9]+|softap[0-9]+|ap[0-9]+|swlan0)[[:space:]]*-[[:space:]]*TetheredState'; then
+    _f=$(cached_dumpsys tethering)
+    if grep -A6 'Tether state:' "$_f" 2>/dev/null | grep -Eiq '(wlan[0-9]+|softap[0-9]+|ap[0-9]+|swlan0)[[:space:]]*-[[:space:]]*TetheredState'; then
         return 0
     fi
     return 1
 }
 
 get_wifi_ssid() {
-    _line=$(dumpsys wifi 2>/dev/null | grep -m1 'mWifiInfo SSID:' | tr -d '\r')
-    _ssid=$(printf '%s\n' "$_line" | sed -nE 's/.*SSID: "([^"]*)".*/\1/p')
+    if [ -n "$PF_ENV_WIFI_SSID" ]; then
+        echo "$PF_ENV_WIFI_SSID"
+        return 0
+    fi
+    _f=$(cached_dumpsys wifi)
+    _line=$(grep -m1 'mWifiInfo SSID:' "$_f" 2>/dev/null | tr -d '\r')
+    _ssid=$(echo "$_line" | sed -nE 's/.*SSID: "([^"]*)".*/\1/p')
     if [ "$_ssid" = "<unknown ssid>" ] || [ -z "$_ssid" ]; then
         echo ""
         return 1
@@ -350,31 +624,37 @@ is_wifi_ssid_exempt() {
 }
 
 is_wifi_connected() {
-    _out=$(dumpsys connectivity 2>/dev/null | grep -E 'WIFI.*(CONNECTED|state)' | head -n 5 | tr '[:lower:]' '[:upper:]')
-    case "$_out" in
-        *"WIFI CONNECTED"*) return 0 ;;
-    esac
-    if printf '%s\n' "$_out" | grep -Eq 'WIFI.*CONNECTED'; then
+    if [ "$PF_ENV_WIFI_CONN" = "1" ]; then return 0; fi
+    if [ "$PF_ENV_WIFI_CONN" = "0" ]; then return 1; fi
+    _f=$(cached_dumpsys connectivity)
+    _out=$(grep -E 'WIFI.*(CONNECTED|state)' "$_f" 2>/dev/null | head -n 5 | tr '[:lower:]' '[:upper:]')
+    if echo "$_out" | grep -Eq 'WIFI.*CONNECTED'; then
         return 0
     fi
-    if printf '%s\n' "$_out" | grep -q 'TRANSPORTS: WIFI' && printf '%s\n' "$_out" | grep -q 'VALIDATED'; then
+    if echo "$_out" | grep -q 'TRANSPORTS: WIFI' && echo "$_out" | grep -q 'VALIDATED'; then
         return 0
     fi
     return 1
 }
 
 is_bt_connected() {
-    if dumpsys bluetooth_manager 2>/dev/null | grep -Eiq 'ConnectionState:[[:space:]]*STATE_CONNECTED|mConnectionState=2|CONNECTION_STATE_CONNECTED'; then
+    # Prefer Tasker native Bluetooth Connected state when passed
+    if [ "$PF_ENV_BT_CONN" = "1" ]; then return 0; fi
+    if [ "$PF_ENV_BT_CONN" = "0" ]; then return 1; fi
+    _f=$(cached_dumpsys bluetooth_manager)
+    if grep -Eiq '^ *ConnectionState:[[:space:]]*STATE_CONNECTED|^ *mConnectionState=2' "$_f" 2>/dev/null; then
         return 0
     fi
-    if dumpsys audio 2>/dev/null | grep -Eiq 'Devices:.*(bt_a2dp|bt_sco|ble_headset|ble_speaker|ble_broadcast)'; then
+    _af=$(cached_dumpsys audio)
+    if grep -Eiq 'Devices:.*(bt_a2dp|bt_sco|ble_headset|ble_speaker|ble_broadcast)' "$_af" 2>/dev/null; then
         return 0
     fi
     return 1
 }
 
 is_location_in_use() {
-    _out=$(dumpsys appops 2>/dev/null | awk '
+    _f=$(cached_dumpsys appops)
+    _out=$(awk '
         /^    Package / {
             pkg = $0
             sub(/^    Package /, "", pkg)
@@ -402,7 +682,7 @@ is_location_in_use() {
                 else print "NOBLOCKS"
             }
         }
-    ' 2>/dev/null)
+    ' "$_f" 2>/dev/null)
     [ -n "$_out" ] || return 1
     case "$_out" in
         *NONE*|*NOBLOCKS*) return 1 ;;
@@ -410,48 +690,56 @@ is_location_in_use() {
     esac
 }
 
+# Parse ONLY active players under PlaybackActivityMonitor (ignore historical events: log).
 is_media_playing() {
-    if dumpsys audio 2>/dev/null | grep -Eiq 'state:started|isMusicActive=true|AudioPlaybackConfiguration.*state:started'; then
-        return 0
-    fi
-    return 1
+    _f=$(cached_dumpsys audio)
+    _hit=$(awk '
+        /PlaybackActivityMonitor/ { inpb = 1; inplayers = 0; next }
+        inpb && /^[[:space:]]*players:/ { inplayers = 1; next }
+        inpb && inplayers && /^[[:space:]]*(events:|ducked players:|faded out players:|muted players:|banned uids:|playback listeners:)/ { inplayers = 0; inpb = 0; next }
+        inpb && inplayers && /state:started/ { found = 1; print; exit }
+        /isMusicActive=true/ { found = 1; print; exit }
+        END { if (found==0) exit 1 }
+    ' "$_f" 2>/dev/null)
+    [ -n "$_hit" ]
 }
 
+# Parse ONLY current audio mode owner and active RecordingActivityMonitor section (ignore historical events: log).
 is_mic_in_use() {
-    # 1. Active phone or VoIP call (use current mAudioModeOwner, avoid historical event log lines)
-    if dumpsys audio 2>/dev/null | grep -Eiq 'mAudioModeOwner:.*mMode=[23]|^mode=MODE_IN_CALL|^mode=MODE_IN_COMMUNICATION|^mode:MODE_IN_CALL|^mode:MODE_IN_COMMUNICATION'; then
+    _f=$(cached_dumpsys audio)
+    if grep -Eiq 'mAudioModeOwner:.*mMode=[23]|^mode=MODE_IN_CALL|^mode=MODE_IN_COMMUNICATION|^mode:MODE_IN_CALL|^mode:MODE_IN_COMMUNICATION' "$_f" 2>/dev/null; then
         return 0
     fi
-    # 2. Active background/foreground recording session (Sleep as Android, Pixel Recorder, etc.)
-    _rec=$(dumpsys audio 2>/dev/null | awk '
-        /RecordingActivityMonitor/ { inrec = 1; next }
-        inrec && /^[A-Z][a-zA-Z]+ActivityMonitor|^[A-Za-z ]+dump:/ { inrec = 0 }
-        inrec && /AudioRecordingConfiguration|rec update riid|session:|pack:/ {
+    _rec=$(awk '
+        /RecordingActivityMonitor/ { inrec = 1; inevents = 0; next }
+        inrec && /^[[:space:]]*(events:|rec update|Log:)/ { inevents = 1; next }
+        inrec && /^[A-Z][a-zA-Z]+ActivityMonitor|^[A-Za-z ]+dump:/ { inrec = 0; inevents = 0; next }
+        inrec && inevents == 0 && /AudioRecordingConfiguration/ {
             if ($0 !~ /silenced:true|release|stop/) {
-                if ($0 ~ /AudioRecordingConfiguration|riid:|clientUid=|pack:/) {
-                    found = 1
-                    print
-                }
+                found = 1
+                print
+                exit
             }
         }
         END { if (found==0) exit 1 }
-    ' 2>/dev/null)
-    if [ -n "$_rec" ]; then
-        return 0
-    fi
-    return 1
+    ' "$_f" 2>/dev/null)
+    [ -n "$_rec" ]
 }
 
 is_charging() {
-    _out=$(dumpsys power 2>/dev/null | grep -m1 'mIsPowered=' | tr '[:upper:]' '[:lower:]')
-    case "$_out" in
-        *"mispowered=true"*) return 0 ;;
-    esac
+    # Prefer Tasker native Power state when passed
+    if [ "$PF_ENV_CHARGING" = "1" ]; then return 0; fi
+    if [ "$PF_ENV_CHARGING" = "0" ]; then return 1; fi
+    _f=$(cached_dumpsys power)
+    if grep -m1 'mIsPowered=' "$_f" 2>/dev/null | grep -iq 'mIsPowered=true'; then
+        return 0
+    fi
     return 1
 }
 
 # ---------- Toggle executors ----------
 set_wifi() {
+    invalidate_cache wifi
     if [ "$1" = "enable" ]; then
         svc wifi enable >/dev/null 2>&1
     else
@@ -460,6 +748,7 @@ set_wifi() {
 }
 
 set_bt() {
+    invalidate_cache bluetooth_manager
     if [ "$1" = "enable" ]; then
         svc bluetooth enable >/dev/null 2>&1
     else
@@ -468,6 +757,7 @@ set_bt() {
 }
 
 set_data() {
+    invalidate_cache telephony.registry
     if [ "$1" = "enable" ]; then
         svc data enable >/dev/null 2>&1
     else
@@ -499,11 +789,14 @@ nfc_cmd_once() {
             svc nfc disable >/dev/null 2>&1 || cmd nfc disable >/dev/null 2>&1
         fi
     fi
+    _rc=$?
+    invalidate_cache nfc
+    return $_rc
 }
 
 set_nfc() {
     _dir="$1"
-    nfc_cmd_once "$_dir"
+    nfc_cmd_once "$_dir" || return 1
     if [ "$_dir" = "disable" ] && [ "$NFC_AUTO_RETRY" = "1" ]; then
         "$PF_SLEEP_CMD" 0.5 2>/dev/null || sleep 1
         _st=$(get_nfc_state)
@@ -532,6 +825,7 @@ set_nfc() {
 set_sensor() {
     _name="$1"
     _action="$2"
+    invalidate_cache sensor_privacy
     if [ "$_action" = "enable" ]; then
         cmd sensor_privacy disable 0 "$_name" >/dev/null 2>&1
     else
@@ -553,12 +847,20 @@ set_battery_saver() {
     else
         cmd power set-mode 0 >/dev/null 2>&1
     fi
+    _rc=$?
+    invalidate_cache power
+    return $_rc
 }
 
 # ---------- Subcommands ----------
 cmd_lock_sensors() {
     if [ "$ENABLED" != "1" ]; then
         log_msg "INFO" "lock-sensors skipped: global ENABLED=0"
+        return 0
+    fi
+    acquire_lock || return 1
+    load_state
+    if is_superseded; then
         return 0
     fi
     if is_exempt_app_foreground; then
@@ -568,16 +870,21 @@ cmd_lock_sensors() {
 
     if [ "$CAMERA_DISABLE_ON_LOCK" = "1" ]; then
         _cam=$(get_sensor_state 2)
-        if [ "$_cam" = "disabled" ]; then
-            log_msg "INFO" "Camera already disabled"
-        else
+        if [ "$_cam" = "enabled" ]; then
             if set_sensor camera disable; then
                 BY_APP_CAMERA=1
                 log_msg "INFO" "Camera disabled on lock"
             else
                 log_msg "WARN" "Camera disable failed"
             fi
+        else
+            log_msg "INFO" "Camera skipped (state=$_cam)"
         fi
+    fi
+
+    if is_superseded; then
+        save_state
+        return 0
     fi
 
     if [ "$MIC_DISABLE_ON_LOCK" = "1" ]; then
@@ -585,15 +892,15 @@ cmd_lock_sensors() {
             log_msg "INFO" "Microphone in use (call or active recording) - skipping disable"
         else
             _mic=$(get_sensor_state 1)
-            if [ "$_mic" = "disabled" ]; then
-                log_msg "INFO" "Microphone already disabled"
-            else
+            if [ "$_mic" = "enabled" ]; then
                 if set_sensor microphone disable; then
                     BY_APP_MIC=1
                     log_msg "INFO" "Microphone disabled on lock"
                 else
                     log_msg "WARN" "Microphone disable failed"
                 fi
+            else
+                log_msg "INFO" "Microphone skipped (state=$_mic)"
             fi
         fi
     fi
@@ -601,9 +908,27 @@ cmd_lock_sensors() {
     save_state
 }
 
+_lock_abort_if_stale() {
+    if is_superseded; then
+        save_state
+        return 0
+    fi
+    if ! is_screen_locked; then
+        log_msg "INFO" "lock aborted mid-flight: screen is no longer locked"
+        save_state
+        return 0
+    fi
+    return 1
+}
+
 cmd_lock() {
     if [ "$ENABLED" != "1" ]; then
         log_msg "INFO" "lock skipped: global ENABLED=0"
+        return 0
+    fi
+    acquire_lock || return 1
+    load_state
+    if is_superseded; then
         return 0
     fi
     if ! is_screen_locked; then
@@ -632,15 +957,18 @@ cmd_lock() {
             log_msg "INFO" "Wi-Fi skipped (connected)"
         else
             _ws=$(get_wifi_state)
-            if [ "$_ws" = "disabled" ]; then
-                log_msg "INFO" "Wi-Fi already disabled"
+            if [ "$_ws" = "enabled" ]; then
+                if set_wifi disable; then
+                    BY_APP_WIFI=1
+                    log_msg "INFO" "Wi-Fi disabled on lock"
+                fi
             else
-                set_wifi disable
-                BY_APP_WIFI=1
-                log_msg "INFO" "Wi-Fi disabled on lock"
+                log_msg "INFO" "Wi-Fi skipped (state=$_ws)"
             fi
         fi
     fi
+
+    _lock_abort_if_stale && return 0
 
     # Bluetooth
     if [ "$BT_DISABLE_ON_LOCK" = "1" ]; then
@@ -648,15 +976,18 @@ cmd_lock() {
             log_msg "INFO" "Bluetooth skipped (device connected)"
         else
             _bs=$(get_bt_state)
-            if [ "$_bs" = "disabled" ]; then
-                log_msg "INFO" "Bluetooth already disabled"
+            if [ "$_bs" = "enabled" ]; then
+                if set_bt disable; then
+                    BY_APP_BT=1
+                    log_msg "INFO" "Bluetooth disabled on lock"
+                fi
             else
-                set_bt disable
-                BY_APP_BT=1
-                log_msg "INFO" "Bluetooth disabled on lock"
+                log_msg "INFO" "Bluetooth skipped (state=$_bs)"
             fi
         fi
     fi
+
+    _lock_abort_if_stale && return 0
 
     # Mobile Data
     if [ "$DATA_DISABLE_ON_LOCK" = "1" ]; then
@@ -666,15 +997,18 @@ cmd_lock() {
             log_msg "INFO" "Mobile Data skipped (media playing)"
         else
             _ds=$(get_data_state)
-            if [ "$_ds" = "disabled" ]; then
-                log_msg "INFO" "Mobile Data already disabled"
+            if [ "$_ds" = "enabled" ]; then
+                if set_data disable; then
+                    BY_APP_DATA=1
+                    log_msg "INFO" "Mobile Data disabled on lock"
+                fi
             else
-                set_data disable
-                BY_APP_DATA=1
-                log_msg "INFO" "Mobile Data disabled on lock"
+                log_msg "INFO" "Mobile Data skipped (state=$_ds)"
             fi
         fi
     fi
+
+    _lock_abort_if_stale && return 0
 
     # Location
     if [ "$LOCATION_DISABLE_ON_LOCK" = "1" ]; then
@@ -682,28 +1016,33 @@ cmd_lock() {
             log_msg "INFO" "Location skipped (in use)"
         else
             _ls=$(get_location_state)
-            if [ "$_ls" = "disabled" ]; then
-                log_msg "INFO" "Location already disabled"
+            if [ "$_ls" = "enabled" ]; then
+                if set_location disable; then
+                    BY_APP_LOCATION=1
+                    log_msg "INFO" "Location disabled on lock"
+                fi
             else
-                set_location disable
-                BY_APP_LOCATION=1
-                log_msg "INFO" "Location disabled on lock"
+                log_msg "INFO" "Location skipped (state=$_ls)"
             fi
         fi
     fi
 
+    _lock_abort_if_stale && return 0
+
     # NFC
     if [ "$NFC_DISABLE_ON_LOCK" = "1" ]; then
         _ns=$(get_nfc_state)
-        if [ "$_ns" = "disabled" ]; then
-            log_msg "INFO" "NFC already disabled"
-        else
+        if [ "$_ns" = "enabled" ]; then
             if set_nfc disable; then
                 BY_APP_NFC=1
                 log_msg "INFO" "NFC disabled on lock"
             fi
+        else
+            log_msg "INFO" "NFC skipped (state=$_ns)"
         fi
     fi
+
+    _lock_abort_if_stale && return 0
 
     # Airplane Mode
     if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ]; then
@@ -711,15 +1050,22 @@ cmd_lock() {
             log_msg "INFO" "Airplane Mode skipped (hotspot active)"
         else
             _as=$(get_airplane_state)
-            if [ "$_as" = "enabled" ]; then
-                log_msg "INFO" "Airplane Mode already enabled"
-            else
+            if [ "$_as" = "disabled" ]; then
                 set_airplane enable
-                BY_APP_AIRPLANE=1
-                log_msg "INFO" "Airplane Mode enabled on lock"
+                _after=$(get_airplane_state)
+                if [ "$_after" = "enabled" ]; then
+                    BY_APP_AIRPLANE=1
+                    log_msg "INFO" "Airplane Mode enabled on lock"
+                else
+                    log_msg "WARN" "Airplane Mode did not read back as enabled (state=$_after)"
+                fi
+            else
+                log_msg "INFO" "Airplane Mode skipped (state=$_as)"
             fi
         fi
     fi
+
+    _lock_abort_if_stale && return 0
 
     # Battery Saver
     if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ]; then
@@ -727,9 +1073,7 @@ cmd_lock() {
             log_msg "INFO" "Battery Saver skipped (device is charging)"
         else
             _bvs=$(get_battery_saver_state)
-            if [ "$_bvs" = "enabled" ]; then
-                log_msg "INFO" "Battery Saver already enabled"
-            else
+            if [ "$_bvs" = "disabled" ]; then
                 set_battery_saver enable
                 _after=$(get_battery_saver_state)
                 if [ "$_after" = "enabled" ]; then
@@ -738,6 +1082,8 @@ cmd_lock() {
                 else
                     log_msg "WARN" "Battery Saver did not read back as enabled (state=$_after)"
                 fi
+            else
+                log_msg "INFO" "Battery Saver skipped (state=$_bvs)"
             fi
         fi
     fi
@@ -745,7 +1091,19 @@ cmd_lock() {
     save_state
 }
 
+_should_restore() {
+    _by_app="$1"
+    _only_flag="$2"
+    if [ "$_only_flag" = "1" ] && [ "$_by_app" != "1" ]; then
+        return 1
+    fi
+    return 0
+}
+
 cmd_unlock() {
+    # Record unlock generation BEFORE acquiring lock so any in-flight lock aborts promptly.
+    record_unlock_gen "$PF_ENV_GEN"
+
     if [ "$ENABLED" != "1" ]; then
         log_msg "INFO" "unlock skipped: global ENABLED=0"
         return 0
@@ -755,104 +1113,167 @@ cmd_unlock() {
         "$PF_SLEEP_CMD" "$UNLOCK_DELAY"
     fi
 
+    acquire_lock || return 1
+    load_state
+
     # Restore sensors immediately
     if [ "$CAMERA_ENABLE_ON_UNLOCK" = "1" ]; then
-        _cam=$(get_sensor_state 2)
-        if [ "$CAMERA_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_cam" = "enabled" ]; then
-            log_msg "INFO" "Camera already enabled on unlock"
+        if _should_restore "$BY_APP_CAMERA" "$RESTORE_ONLY_IF_BY_APP"; then
+            _cam=$(get_sensor_state 2)
+            if [ "$CAMERA_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_cam" = "enabled" ]; then
+                BY_APP_CAMERA=0
+                log_msg "INFO" "Camera already enabled on unlock"
+            elif set_sensor camera enable; then
+                _after=$(get_sensor_state 2)
+                if [ "$_after" = "disabled" ]; then
+                    log_msg "WARN" "Camera still disabled after unlock attempt"
+                else
+                    BY_APP_CAMERA=0
+                    log_msg "INFO" "Camera enabled on unlock"
+                fi
+            fi
         else
-            set_sensor camera enable
-            log_msg "INFO" "Camera enabled on unlock"
+            log_msg "INFO" "Camera left as-is on unlock (not disabled by PrivacyFlip)"
         fi
-        BY_APP_CAMERA=0
     fi
 
     if [ "$MIC_ENABLE_ON_UNLOCK" = "1" ]; then
-        _mic=$(get_sensor_state 1)
-        if [ "$MIC_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_mic" = "enabled" ]; then
-            log_msg "INFO" "Microphone already enabled on unlock"
+        if _should_restore "$BY_APP_MIC" "$RESTORE_ONLY_IF_BY_APP"; then
+            _mic=$(get_sensor_state 1)
+            if [ "$MIC_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_mic" = "enabled" ]; then
+                BY_APP_MIC=0
+                log_msg "INFO" "Microphone already enabled on unlock"
+            elif set_sensor microphone enable; then
+                _after=$(get_sensor_state 1)
+                if [ "$_after" = "disabled" ]; then
+                    log_msg "WARN" "Microphone still disabled after unlock attempt"
+                else
+                    BY_APP_MIC=0
+                    log_msg "INFO" "Microphone enabled on unlock"
+                fi
+            fi
         else
-            set_sensor microphone enable
-            log_msg "INFO" "Microphone enabled on unlock"
+            log_msg "INFO" "Microphone left as-is on unlock (not disabled by PrivacyFlip)"
         fi
-        BY_APP_MIC=0
     fi
 
-    # Protection modes (turn OFF on unlock)
+    # Protection modes (turn OFF on unlock; keep BY_APP=1 if disable fails)
     if [ "$AIRPLANE_DISABLE_ON_UNLOCK" = "1" ]; then
-        if [ "$AIRPLANE_ONLY_IF_BY_APP" = "1" ] && [ "$BY_APP_AIRPLANE" != "1" ]; then
-            log_msg "INFO" "Airplane Mode left on (not enabled by PrivacyFlip)"
+        if _should_restore "$BY_APP_AIRPLANE" "$AIRPLANE_ONLY_IF_BY_APP"; then
+            _as=$(get_airplane_state)
+            if [ "$_as" = "disabled" ]; then
+                BY_APP_AIRPLANE=0
+                log_msg "INFO" "Airplane Mode already disabled on unlock"
+            else
+                set_airplane disable
+                _after=$(get_airplane_state)
+                if [ "$_after" = "disabled" ]; then
+                    BY_APP_AIRPLANE=0
+                    log_msg "INFO" "Airplane Mode disabled on unlock"
+                else
+                    log_msg "WARN" "Airplane Mode disable failed on unlock (state=$_after); keeping ownership"
+                fi
+            fi
         else
-            set_airplane disable
-            log_msg "INFO" "Airplane Mode disabled on unlock"
+            log_msg "INFO" "Airplane Mode left on (not enabled by PrivacyFlip)"
         fi
-        BY_APP_AIRPLANE=0
     fi
 
     if [ "$BATTERY_SAVER_DISABLE_ON_UNLOCK" = "1" ]; then
-        if [ "$BATTERY_SAVER_ONLY_IF_BY_APP" = "1" ] && [ "$BY_APP_BATTERY_SAVER" != "1" ]; then
-            log_msg "INFO" "Battery Saver left on (not enabled by PrivacyFlip)"
+        if _should_restore "$BY_APP_BATTERY_SAVER" "$BATTERY_SAVER_ONLY_IF_BY_APP"; then
+            _bvs=$(get_battery_saver_state)
+            if [ "$_bvs" = "disabled" ]; then
+                BY_APP_BATTERY_SAVER=0
+                log_msg "INFO" "Battery Saver already disabled on unlock"
+            else
+                set_battery_saver disable
+                _after=$(get_battery_saver_state)
+                if [ "$_after" = "disabled" ]; then
+                    BY_APP_BATTERY_SAVER=0
+                    log_msg "INFO" "Battery Saver disabled on unlock"
+                else
+                    log_msg "WARN" "Battery Saver disable failed on unlock (state=$_after); keeping ownership"
+                fi
+            fi
         else
-            set_battery_saver disable
-            log_msg "INFO" "Battery Saver disabled on unlock"
+            log_msg "INFO" "Battery Saver left on (not enabled by PrivacyFlip)"
         fi
-        BY_APP_BATTERY_SAVER=0
     fi
 
     # Regular radios & services
     if [ "$WIFI_ENABLE_ON_UNLOCK" = "1" ]; then
-        _ws=$(get_wifi_state)
-        if [ "$WIFI_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ws" = "enabled" ]; then
-            log_msg "INFO" "Wi-Fi already enabled on unlock"
+        if _should_restore "$BY_APP_WIFI" "$RESTORE_ONLY_IF_BY_APP"; then
+            _ws=$(get_wifi_state)
+            if [ "$WIFI_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ws" = "enabled" ]; then
+                BY_APP_WIFI=0
+                log_msg "INFO" "Wi-Fi already enabled on unlock"
+            elif set_wifi enable; then
+                BY_APP_WIFI=0
+                log_msg "INFO" "Wi-Fi enabled on unlock"
+            fi
         else
-            set_wifi enable
-            log_msg "INFO" "Wi-Fi enabled on unlock"
+            log_msg "INFO" "Wi-Fi left as-is on unlock (not disabled by PrivacyFlip)"
         fi
-        BY_APP_WIFI=0
     fi
 
     if [ "$BT_ENABLE_ON_UNLOCK" = "1" ]; then
-        _bs=$(get_bt_state)
-        if [ "$BT_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_bs" = "enabled" ]; then
-            log_msg "INFO" "Bluetooth already enabled on unlock"
+        if _should_restore "$BY_APP_BT" "$RESTORE_ONLY_IF_BY_APP"; then
+            _bs=$(get_bt_state)
+            if [ "$BT_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_bs" = "enabled" ]; then
+                BY_APP_BT=0
+                log_msg "INFO" "Bluetooth already enabled on unlock"
+            elif set_bt enable; then
+                BY_APP_BT=0
+                log_msg "INFO" "Bluetooth enabled on unlock"
+            fi
         else
-            set_bt enable
-            log_msg "INFO" "Bluetooth enabled on unlock"
+            log_msg "INFO" "Bluetooth left as-is on unlock (not disabled by PrivacyFlip)"
         fi
-        BY_APP_BT=0
     fi
 
     if [ "$DATA_ENABLE_ON_UNLOCK" = "1" ]; then
-        _ds=$(get_data_state)
-        if [ "$DATA_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ds" = "enabled" ]; then
-            log_msg "INFO" "Mobile Data already enabled on unlock"
+        if _should_restore "$BY_APP_DATA" "$RESTORE_ONLY_IF_BY_APP"; then
+            _ds=$(get_data_state)
+            if [ "$DATA_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ds" = "enabled" ]; then
+                BY_APP_DATA=0
+                log_msg "INFO" "Mobile Data already enabled on unlock"
+            elif set_data enable; then
+                BY_APP_DATA=0
+                log_msg "INFO" "Mobile Data enabled on unlock"
+            fi
         else
-            set_data enable
-            log_msg "INFO" "Mobile Data enabled on unlock"
+            log_msg "INFO" "Mobile Data left as-is on unlock (not disabled by PrivacyFlip)"
         fi
-        BY_APP_DATA=0
     fi
 
     if [ "$LOCATION_ENABLE_ON_UNLOCK" = "1" ]; then
-        _ls=$(get_location_state)
-        if [ "$LOCATION_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ls" = "enabled" ]; then
-            log_msg "INFO" "Location already enabled on unlock"
+        if _should_restore "$BY_APP_LOCATION" "$RESTORE_ONLY_IF_BY_APP"; then
+            _ls=$(get_location_state)
+            if [ "$LOCATION_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ls" = "enabled" ]; then
+                BY_APP_LOCATION=0
+                log_msg "INFO" "Location already enabled on unlock"
+            elif set_location enable; then
+                BY_APP_LOCATION=0
+                log_msg "INFO" "Location enabled on unlock"
+            fi
         else
-            set_location enable
-            log_msg "INFO" "Location enabled on unlock"
+            log_msg "INFO" "Location left as-is on unlock (not disabled by PrivacyFlip)"
         fi
-        BY_APP_LOCATION=0
     fi
 
     if [ "$NFC_ENABLE_ON_UNLOCK" = "1" ]; then
-        _ns=$(get_nfc_state)
-        if [ "$NFC_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ns" = "enabled" ]; then
-            log_msg "INFO" "NFC already enabled on unlock"
+        if _should_restore "$BY_APP_NFC" "$RESTORE_ONLY_IF_BY_APP"; then
+            _ns=$(get_nfc_state)
+            if [ "$NFC_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ns" = "enabled" ]; then
+                BY_APP_NFC=0
+                log_msg "INFO" "NFC already enabled on unlock"
+            elif set_nfc enable; then
+                BY_APP_NFC=0
+                log_msg "INFO" "NFC enabled on unlock"
+            fi
         else
-            set_nfc enable
-            log_msg "INFO" "NFC enabled on unlock"
+            log_msg "INFO" "NFC left as-is on unlock (not disabled by PrivacyFlip)"
         fi
-        BY_APP_NFC=0
     fi
 
     save_state
@@ -873,11 +1294,13 @@ cmd_toggle() {
         _new=1
         _label="ON"
     fi
+    _tmp="${PF_CONF}.tmp.$$"
     if grep -q '^ENABLED=' "$PF_CONF"; then
-        _tmp="${PF_CONF}.tmp"
-        sed "s/^ENABLED=.*/ENABLED=$_new/" "$PF_CONF" > "$_tmp" && mv "$_tmp" "$PF_CONF"
+        sed "s/^ENABLED=.*/ENABLED=$_new/" "$PF_CONF" > "$_tmp" && mv -f "$_tmp" "$PF_CONF"
     else
-        printf '\nENABLED=%s\n' "$_new" >> "$PF_CONF"
+        cat "$PF_CONF" > "$_tmp"
+        printf '\nENABLED=%s\n' "$_new" >> "$_tmp"
+        mv -f "$_tmp" "$PF_CONF"
     fi
     log_msg "INFO" "toggle: ENABLED=$_new"
     echo "PrivacyFlip: $_label"
@@ -907,6 +1330,7 @@ cmd_status() {
 ENABLED=$ENABLED
 LOCK_DELAY=$LOCK_DELAY
 UNLOCK_DELAY=$UNLOCK_DELAY
+RESTORE_ONLY_IF_BY_APP=$RESTORE_ONLY_IF_BY_APP
 wifi=$(get_wifi_state) (connected=$_wifi_conn, ssid=${_ssid:-none}, exempt=$_ssid_exempt)
 bluetooth=$(get_bt_state) (connected=$_bt_conn)
 mobile_data=$(get_data_state) (media_playing=$_media)
@@ -923,19 +1347,33 @@ EOF
 }
 
 # ---------- Main ----------
+init_cache_dir || true
 load_config
 load_state
 
 _cmd="${1:-status}"
+[ $# -gt 0 ] && shift
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --gen)
+            PF_ENV_GEN="${2:-}"
+            shift 2 2>/dev/null || shift
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+_LOCK_GEN="$PF_ENV_GEN"
+
 case "$_cmd" in
     lock-sensors) cmd_lock_sensors ;;
     lock) cmd_lock ;;
     unlock) cmd_unlock ;;
     toggle) cmd_toggle ;;
     status) cmd_status ;;
-    get-lock-delay) echo "$LOCK_DELAY" ;;
     *)
-        echo "Usage: $0 {lock-sensors|lock|unlock|toggle|status|get-lock-delay}" >&2
+        echo "Usage: $0 {lock-sensors|lock|unlock|toggle|status} [--gen <N>]" >&2
         exit 2
         ;;
 esac
