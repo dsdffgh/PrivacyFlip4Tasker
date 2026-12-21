@@ -10,7 +10,7 @@
 
 - **执行环境**：Windows + Python 3 + MSYS2 `D:\msys64\usr\bin\sh.exe` + mock 命令目录（注入 `PATH`）
 - **复现命令**：`python .\tests\run_tests.py`
-- **结果汇总**：**19/19 通过**（含 `test_17`、`test_18`、`test_19` 新增测试及扩展后的 `test_11`）
+- **结果汇总**：**22/22 通过**（含 `test_20`、`test_21`、`test_22` 新增测试及扩展后的 `test_11`）
 
 | 用例 | 执行操作 | 实际观测结果 |
 |---|---|---|
@@ -24,7 +24,7 @@
 | `test_08_tasker_native_env_overrides_skip_dumpsys` | 传入 `PF_ENV_BT_CONN=1`、`PF_ENV_CHARGING=1`、`PF_ENV_WIFI_CONN=1`、`PF_ENV_WIFI_SSID=TaskerSSID` 运行 `status` | 输出采用环境变量值，且未调用 `dumpsys connectivity` |
 | `test_09_hotspot_exempt_nfc_retry_and_active_recording` | 模拟 `ap0 - TetheredState`、NFC 首次关闭被弹回 `mState=on`、`RecordingActivityMonitor` 活跃录音 | Wi-Fi/移动数据/飞行模式均未关闭；`cmd nfc disable-nfc` 被执行 >=2 次完成重试；麦克风跳过关闭 |
 | `test_10_log_rotation_trims_file` | 预置 350 行日志文件，设置 `MAX_LOG_LINES=300` 运行 `PF_ENV_LOCKED=0 toggle` | 日志被裁剪至 <=205 行 |
-| `test_11_tasker_xml_integrity` | 用 `ElementTree` 解析 `tasker/PrivacyFlip4Tasker.prj.xml` | 首节点为 `Project`，`tv="6.7.9"`，`pids`/`tids` 与实际 Profile/Task 一致，含 `PF_WifiConnected`（`State 160`）与 `PF_WatchData`（`Event 2075`, `Global: mobile_data=1`）；所有 `Action 123` 均集中在 `PF_RunShell` 并同时提供 Root（`arg2=1, arg8=0`）与 Shizuku（`arg2=0, arg8=1`）分支；`PF_ApplyNative` 覆盖全部 7 个原生开关动作码且均带 `<se>false</se>` |
+| `test_11_tasker_xml_integrity` | 用 `ElementTree` 解析 `tasker/PrivacyFlip4Tasker.prj.xml` | 首节点为 `Project`，`tv="6.7.9"`，`pids`/`tids` 与实际 Profile/Task 一致，含 `PF_WifiConnected`（`State 160`）与 `PF_WatchData`（`Event 2075`, `Global: mobile_data=1`）；所有 `Action 123` 均集中在 `PF_RunShell` 并同时提供 Root（`arg2=1, arg8=0`）与 Shizuku（`arg2=0, arg8=1`）分支；`PF_ApplyNative` 覆盖全部 7 个原生开关动作码且均带 `<se>false</se>`；`PF_Settings`（ID `519`）使用 `378`（`List Dialog`）与 `360`（`Input Dialog`）且均带 `<se>false</se>` |
 | `test_12_oppo_android13_real_dumpsys_formats` | 回放 OPPO PFEM10 Android 13 真实片段（空 `sensor_privacy`、`mIsDataEnabled=[Z@f8df991`、字符串枚举 `mMode=MODE_IN_CALL`、`ducked players piids:`） | 空 `sensor_privacy` 返回 `enabled`，移动数据回退读取 `mobile_data3`，活跃通话与活跃播放正确识别，历史日志不误判 |
 | `test_13_privilege_backend_detection_and_check` | 分别模拟 `uid=0`、`uid=10123+su`、`uid=2000`、`uid=10123` 无 `su` 及 `PRIVILEGE_BACKEND=direct` | 依次输出 `root`、`root-su`、`shizuku`、`none`（`rc=1`）、`direct` |
 | `test_14_reblock_watcher_respects_ownership_and_cap` | 测试 `BY_APP_WIFI=0`/`BY_APP_NFC=1`、`REBLOCK_RUNS=5` 达上限、`KEEP_OFF_WHILE_LOCKED=0`、`unlock` 重置计数 | 仅重关 `BY_APP_NFC=1` 的 NFC，`REBLOCK_RUNS` 增至 `1`；达上限或关闭开关时不执行；`unlock` 后重置为 `0` |
@@ -33,6 +33,9 @@
 | `test_17_readback_noop_does_not_claim_ownership` | 开启 `nfc_noop` 与 `sensor_noop`（复现 ColorOS 13 退出码为 `0` 但未实际切换），执行 `lock-sensors` 与 `lock` | `BY_APP_CAMERA=0`、`BY_APP_MIC=0`、`BY_APP_NFC=0`，不再误认领所有权 |
 | `test_18_native_plan_commit_skips_shell_and_falls_back` | 先执行 `plan-lock`，模拟原生动作仅关闭 Wi-Fi（NFC 仍开启），再执行 `commit-lock`；另模拟 `plan-lock` 后被解锁打断并执行 `plan-unlock`/`commit-unlock`；最后测试 `ACTION_MODE=shell` | `plan-lock` 输出 `MODE=native` 且不触发任何写命令；`commit-lock` 跳过 `svc wifi disable` 并记 `BY_APP_WIFI=1`，NFC 回退执行 `cmd nfc disable-nfc` 并记 `BY_APP_NFC=1`；中断态解锁自动对账并恢复 Wi-Fi；`ACTION_MODE=shell` 时输出 `MODE=shell` |
 | `test_19_doctor_readonly_report_and_uninit_tasker_vars` | 预置 `WRITE_SECURE_SETTINGS: granted=false` 与原版 `enabled=3` mock 输出运行 `doctor`；再传入未初始化字面量 `PF_ENV_WIFI_SSID="%PF_WIFI_SSID"` 运行 `status` | `doctor` 输出完整诊断且无任何写命令（仅允许只读 `cmd nfc help`）；`status` 自动回退解析 `dumpsys wifi` 得到 `ssid=HomeWiFi` |
+| `test_20_unlock_restores_residual_owned_when_disabled` | `ENABLED=1` 锁屏（BT 手动关闭、NFC 与省电归本工具所有），再设 `ENABLED=0` 与 `RESTORE_ONLY_IF_BY_APP=0` 运行 `plan-unlock`/`commit-unlock`，随后二次执行 `plan-unlock`/`unlock` | 首次解锁仅恢复已认领的 NFC 与省电模式并清零，未误开手动关闭的 BT；二次解锁返回 `MODE=skip` 且无写命令 |
+| `test_21_battery_saver_skips_when_exempt_app_running` | 设置 `BATTERY_SAVER_EXEMPT_APPS="com.ollix.fogofworld"`，分别模拟含 `isForeground=true` 与不含 `isForeground=true` 的服务运行 `status`/`plan-lock`/`lock` | 活跃前台服务时显示 `bs_exempt_running=yes`，跳过 `BATTERY_SAVER=enable` 并保持 `BY_APP_BATTERY_SAVER=0`；无前台服务时正常开启省电并记 `BY_APP_BATTERY_SAVER=1` |
+| `test_22_config_menu_action_and_set_subcommands` | 测试 `config-menu` 主/子菜单、`config-action` 布尔/枚举切换与 `PROMPT|`、`config-set` 合法列表与非法键/数字校验 | 多值预览将 `,` 替换为 ` | ` 避免对话框错位切分；切换与写入均正确持久化；非法键与非整数 `LOCK_DELAY` 返回 `rc=2` |
 
 ---
 

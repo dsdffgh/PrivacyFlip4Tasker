@@ -19,14 +19,15 @@
 | 定位锁屏关闭 / 解锁恢复 | 已实现 | 移植自 `ConnectionStateChecker.kt` 的 `dumpsys appops` 检测 |
 | NFC 锁屏关闭 / 解锁恢复 | 已实现 | Android 15+ 优先 `cmd nfc`，可选最多 3 次自动重试 |
 | 相机 / 麦克风隐私开关 | 已实现 | Android 12+ `cmd sensor_privacy`；**默认关闭锁屏关麦**以保护录音 |
-| 飞行模式 / 省电模式 | 已实现 | 充电时跳过省电模式；仅恢复本脚本开启的项 |
-| 严格 `BY_APP_*` 所有权 | 已实现 | 默认 `RESTORE_ONLY_IF_BY_APP=1`，解锁时不误开手动关闭的项；恢复失败保留标记 |
+| 飞行模式 / 省电模式 | 已实现 | 充电中或 `BATTERY_SAVER_EXEMPT_APPS` 中应用正在运行时（前台或活跃前台服务，如 `com.ollix.fogofworld`）跳过省电模式；`BATTERY_SAVER_PAUSE_ALL_APPS` 控制是否通过 `battery_saver_constants` 暂停全部非白名单后台应用，并在解锁时还原原始值 |
+| 严格 `BY_APP_*` 所有权与 `ENABLED=0` 残留恢复 | 已实现 | 默认 `RESTORE_ONLY_IF_BY_APP=1`，解锁时不误开手动关闭的项；恢复失败保留标记。即使总开关改为 `ENABLED=0`，下一次解锁仍会恢复此前由本工具改动的残留项 |
 | 并发锁 / 世代号防乱序 / 原子状态写 | 已实现 | `mkdir` 互斥锁（60s stale 回收）+ `PF_ENV_GEN` supersede 检查 + `mv -f` |
 | `Keep Off While Locked`（`ReblockWatcher`） | 已实现 | 默认关闭（`KEEP_OFF_WHILE_LOCKED=0`）；开启后通过 6 个系统广播 + `Custom Setting (Global: mobile_data)` 监听并在 2 秒去抖后仅重关 `BY_APP_*=1` 项，每次锁屏上限 `MAX_REBLOCKS_PER_LOCK=5` |
 | 原生动作优先 + Shell 回退 | 已实现 | 默认 `ACTION_MODE="native"`：`plan-*` 生成清单 → `PF_ApplyNative` 调用 Tasker 原生开关（`425`/`294`/`433`/`905`/`317`/`333`/`175`）→ `commit-*` 读回校验并在未生效时回退 Shell；设为 `ACTION_MODE="shell"` 则全程走 Shell |
 | 统一读回校验与 `doctor` 自检 | 已实现 | 所有开关切换前后的 `BY_APP_*` 认领与释放均经过 `verify_state` 读回确认；提供只读 `doctor` 子命令（Tasker 内可运行 `PF_Doctor`）检查权限、ROM 限制与原版冲突 |
 | 多后端特权检测与 Root 开关 | 已实现 | `PRIVILEGE_BACKEND` 支持 `auto`（`root` > `root-su` > `shizuku`）/ `root` / `shizuku` / `direct`；Tasker 内可通过 `PF_ToggleRootMode`（`%PF_USE_ROOT`）在 Shizuku 与 Root 执行之间切换。Dhizuku 依赖 Java Device Owner Binder，纯 Shell 不可用 |
 | 快捷设置磁贴与锁屏防误关保护 | 已实现 | 内置 `PF_SetupTile` / `PF_SyncTile` 绑定 Tasker 磁贴 #2（`active` / `inactive` / `unavailable`），锁屏时拒绝关闭保护（`--locked`） |
+| Tasker 交互式设置菜单（`PF_Settings`） | 已实现 | 在 Tasker 中运行 `PF_Settings`（`List Dialog` + `Input Dialog`）即可分组查看与修改全部配置项、切换 Root/Shizuku（`%PF_USE_ROOT`）与 `%PF_LOCK_DELAY` |
 
 ## 与上一版相比的工程修正
 
@@ -43,7 +44,7 @@
 - `config/privacyflip.conf`：默认配置（已脱敏，不含个人 Wi-Fi SSID）
 - `tasker/PrivacyFlip4Tasker.prj.xml`：Tasker 项目文件（项目名 `PrivacyFlip`）
 - `tools/deploy.ps1`：通过 ADB 推送到手机并执行 `status` 冒烟测试
-- `tests/run_tests.py`：离线回归测试（含历史日志噪音、多用户干扰、CRLF、并发锁、世代号与 XML 完整性校验）
+- `tests/run_tests.py`：22 项离线回归测试（含历史日志噪音、多用户干扰、CRLF、并发锁、世代号、`ENABLED=0` 残留恢复、省电运行中应用豁免、`config-*` 与 XML 完整性校验）
 
 ## 部署与配置
 
@@ -60,7 +61,7 @@
    adb shell pm grant net.dinglisch.android.taskerm android.permission.WRITE_SECURE_SETTINGS
    ```
 
-4. 在手机上编辑 `/sdcard/Tasker/configs/privacyflip.conf` 自定义策略（如 `ACTION_MODE`、`WIFI_EXEMPT_SSIDS`、`EXEMPT_APPS`、`MIC_DISABLE_ON_LOCK`、`KEEP_OFF_WHILE_LOCKED`、`MAX_REBLOCKS_PER_LOCK`、`PRIVILEGE_BACKEND`）。锁屏延迟时间由 Tasker 变量 `%PF_LOCK_DELAY`（秒，默认 `10`）控制。
+4. 可直接在 Tasker 中运行 **`PF_Settings`** 打开交互式配置菜单，或手动编辑 `/sdcard/Tasker/configs/privacyflip.conf`（如 `ACTION_MODE`、`WIFI_EXEMPT_SSIDS`、`EXEMPT_APPS`、`BATTERY_SAVER_EXEMPT_APPS`、`BATTERY_SAVER_PAUSE_ALL_APPS`、`MIC_DISABLE_ON_LOCK`、`KEEP_OFF_WHILE_LOCKED`、`MAX_REBLOCKS_PER_LOCK`、`PRIVILEGE_BACKEND`）。说明：`PF_PowerState` 仅负责监听充电状态，`PF_WatchPowerSave` 仅负责 `Keep Off While Locked` 重关监听；真正控制锁屏开启省电模式（从而暂停后台应用）的是 `BATTERY_SAVER_ENABLE_ON_LOCK`。锁屏延迟时间由 Tasker 变量 `%PF_LOCK_DELAY`（秒，默认 `10`）控制。
 5. 如需切换到 Root 模式执行 Shell 回退，在 Tasker 中运行 `PF_ToggleRootMode`（将 `%PF_USE_ROOT` 切换为 `1`）或在配置中设置 `PRIVILEGE_BACKEND="root"`；随时可运行 `PF_Doctor`（或 `sh /sdcard/Tasker/scripts/privacyflip.sh doctor`）执行只读自检。
 6. 如需使用快捷设置磁贴，在 Tasker 中运行一次 `PF_SetupTile`，然后下拉通知栏编辑并添加 **Tasker 磁贴 #2**。点击可切换全局开关（锁屏状态下只允许开启、不允许关闭，防止他人误操作）。
 

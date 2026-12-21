@@ -19,14 +19,15 @@ A migration of [dorumrr/privacyFlip](https://github.com/dorumrr/privacyFlip) (MI
 | Location disable on lock / restore on unlock | Implemented | Ported `dumpsys appops` detection from upstream `ConnectionStateChecker.kt` |
 | NFC disable on lock / restore on unlock | Implemented | Android 15+ uses `cmd nfc`; optional auto-retry (up to 3 attempts) |
 | Camera / Microphone sensor privacy | Implemented | Android 12+ `cmd sensor_privacy`; **mic disable defaults to off** to protect active recordings |
-| Airplane Mode / Battery Saver | Implemented | Skips Battery Saver while charging; restores only modes turned on by this tool |
-| Strict `BY_APP_*` ownership | Implemented | `RESTORE_ONLY_IF_BY_APP=1` by default; keeps ownership flag if restoration fails |
+| Airplane Mode / Battery Saver | Implemented | Skips Battery Saver while charging or when a `BATTERY_SAVER_EXEMPT_APPS` app is actively running (foreground or foreground service, e.g. `com.ollix.fogofworld`); `BATTERY_SAVER_PAUSE_ALL_APPS` controls whether background apps are paused (`battery_saver_constants`) and restores prior OEM constants on unlock |
+| Strict `BY_APP_*` ownership & `ENABLED=0` residual restore | Implemented | `RESTORE_ONLY_IF_BY_APP=1` by default; keeps ownership flag if restoration fails. Even after toggling `ENABLED=0`, the next unlock still restores residual features previously owned by this tool (`has_any_owned_feature`) |
 | Mutex, generation supersede & atomic writes | Implemented | `mkdir` mutex (60s stale reclaim) + `PF_ENV_GEN` supersede + `tmp + mv -f` |
 | `Keep Off While Locked` (`ReblockWatcher`) | Implemented | Opt-in (`KEEP_OFF_WHILE_LOCKED=0`); 6 system broadcast profiles + `Custom Setting (Global: mobile_data)`, 2s debounce, only re-blocks `BY_APP_*=1`, capped at `MAX_REBLOCKS_PER_LOCK=5` |
 | Native-first actions + Shell fallback | Implemented | Default `ACTION_MODE="native"`: `plan-*` → `PF_ApplyNative` (`425`/`294`/`433`/`905`/`317`/`333`/`175`) → `commit-*` read-back & fallback. Set `ACTION_MODE="shell"` to run shell only |
 | Read-back verification & `doctor` self-check | Implemented | `verify_state` confirms state transitions before claiming/clearing `BY_APP_*`; read-only `doctor` (`PF_Doctor`) checks permissions, ROM quirks, and legacy app conflicts |
 | Multi-backend privilege & Root switch | Implemented | `PRIVILEGE_BACKEND`: `auto` (`root` > `root-su` > `shizuku`) / `root` / `shizuku` / `direct`. In Tasker, run `PF_ToggleRootMode` (`%PF_USE_ROOT`). Dhizuku requires Java Binder APIs and is unsupported in pure shell |
 | Quick Settings tile & lockscreen guard | Implemented | `PF_SetupTile` / `PF_SyncTile` binds Tasker Tile #2 (`active` / `inactive` / `unavailable`); refuses disabling protection while locked (`--locked`) |
+| Interactive Tasker settings menu (`PF_Settings`) | Implemented | Run `PF_Settings` in Tasker (`List Dialog` + `Input Dialog`) to browse and edit every key in `privacyflip.conf`, toggle Root/Shizuku (`%PF_USE_ROOT`), and update `%PF_LOCK_DELAY` without touching files |
 
 ## Engineering Improvements
 
@@ -43,7 +44,7 @@ A migration of [dorumrr/privacyFlip](https://github.com/dorumrr/privacyFlip) (MI
 - `config/privacyflip.conf` — Default configuration (no personal SSIDs)
 - `tasker/PrivacyFlip4Tasker.prj.xml` — Tasker 6.7.9 project (`PrivacyFlip`)
 - `tools/deploy.ps1` — ADB deployment helper with smoke check
-- `tests/run_tests.py` — 19 offline regression tests (caching, CRLF, ownership, supersede, no-op read-back, native plan/commit, `doctor`, and XML integrity)
+- `tests/run_tests.py` — 22 offline regression tests (caching, CRLF, ownership, `ENABLED=0` residual restore, supersede, no-op read-back, native plan/commit, Battery Saver running-app exemption, `doctor`, `config-*`, and XML integrity)
 
 ## Deployment & Configuration
 
@@ -60,7 +61,7 @@ A migration of [dorumrr/privacyFlip](https://github.com/dorumrr/privacyFlip) (MI
    adb shell pm grant net.dinglisch.android.taskerm android.permission.WRITE_SECURE_SETTINGS
    ```
 
-4. Customize `/sdcard/Tasker/configs/privacyflip.conf` (`ACTION_MODE`, `WIFI_EXEMPT_SSIDS`, `EXEMPT_APPS`, `MIC_DISABLE_ON_LOCK`, `KEEP_OFF_WHILE_LOCKED`, `MAX_REBLOCKS_PER_LOCK`, `PRIVILEGE_BACKEND`, plus per-feature `*_DISABLE_ON_LOCK`, `*_ENABLE_ON_UNLOCK`, `*_ONLY_IF_UNUSED`, `*_ONLY_IF_NOT_ENABLED`). Lock delay is controlled by Tasker variable `%PF_LOCK_DELAY` (seconds, default `10`).
+4. Customize settings directly in Tasker by running **`PF_Settings`**, or edit `/sdcard/Tasker/configs/privacyflip.conf` (`ACTION_MODE`, `WIFI_EXEMPT_SSIDS`, `EXEMPT_APPS`, `BATTERY_SAVER_EXEMPT_APPS`, `BATTERY_SAVER_PAUSE_ALL_APPS`, `MIC_DISABLE_ON_LOCK`, `KEEP_OFF_WHILE_LOCKED`, `MAX_REBLOCKS_PER_LOCK`, `PRIVILEGE_BACKEND`, plus per-feature `*_DISABLE_ON_LOCK`, `*_ENABLE_ON_UNLOCK`, `*_ONLY_IF_UNUSED`, `*_ONLY_IF_NOT_ENABLED`). Note: `PF_PowerState` only tracks charging state and `PF_WatchPowerSave` only watches reblock; to disable lock-screen Battery Saver (which pauses background apps), turn off `BATTERY_SAVER_ENABLE_ON_LOCK`. Lock delay is controlled by Tasker variable `%PF_LOCK_DELAY` (seconds, default `10`).
 5. To switch Tasker shell execution between Shizuku and Root, run `PF_ToggleRootMode` (`%PF_USE_ROOT`), or set `PRIVILEGE_BACKEND="root"` in config. Run `PF_Doctor` (or `sh /sdcard/Tasker/scripts/privacyflip.sh doctor`) anytime for a read-only diagnostic check.
 6. For Quick Settings control, run `PF_SetupTile` once in Tasker and add **Tasker Tile #2** to your Quick Settings panel.
 
