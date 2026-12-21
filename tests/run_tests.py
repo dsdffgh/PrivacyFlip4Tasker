@@ -35,6 +35,7 @@ class PrivacyFlipShellTests(unittest.TestCase):
         self.pf_log_path = self.tmp / "privacyflip.log"
         self.pf_lockdir = self.tmp / ".privacyflip.lock"
         self.pf_gen_file = self.tmp / ".privacyflip.unlock_gen"
+        self.pf_pending_file = self.tmp / ".privacyflip.pending"
 
         self._write_default_mocks()
         self.write_conf("")
@@ -76,6 +77,11 @@ else
     exit 1
 fi
 ''')
+        self._mk_mock("pm", f'''
+if [ "$1" = "list" ] && [ "$2" = "packages" ]; then
+    cat "{sd}/pm_packages" 2>/dev/null || true
+fi
+''')
         self._mk_mock("dumpsys", f'''
 svc="$1"
 echo "$svc" >> "{dlog}"
@@ -92,6 +98,10 @@ case "$svc" in
     connectivity) cat "{sd}/dumpsys_connectivity" 2>/dev/null ;;
     appops) cat "{sd}/dumpsys_appops" 2>/dev/null ;;
     audio) cat "{sd}/dumpsys_audio" 2>/dev/null ;;
+    package)
+        pkg="$2"
+        cat "{sd}/dumpsys_pkg_$pkg" 2>/dev/null || true
+        ;;
 esac
 ''')
         self._mk_mock("settings", f'''
@@ -115,9 +125,23 @@ elif [ "$1" = "bluetooth" ] && [ "$2" = "disable" ]; then
 elif [ "$1" = "bluetooth" ] && [ "$2" = "enable" ]; then
     echo "  state: ON" > "{sd}/dumpsys_bt"
 elif [ "$1" = "nfc" ] && [ "$2" = "disable" ]; then
+    if [ -f "{sd}/nfc_noop" ]; then
+        echo "Killed" >&2
+        exit 137
+    fi
     echo "mState=off" > "{sd}/dumpsys_nfc"
 elif [ "$1" = "nfc" ] && [ "$2" = "enable" ]; then
     echo "mState=on" > "{sd}/dumpsys_nfc"
+elif [ "$1" = "data" ] && [ "$2" = "disable" ]; then
+    if [ ! -f "{sd}/data_noop" ]; then
+        echo "0" > "{sd}/setting_global_mobile_data"
+        printf "mActiveDataSubId=2\\n  phoneId=0 subId=1 \\n  phoneId=1 subId=2 \\n  Phone Id=0\\n    mIsDataEnabled=false\\n  Phone Id=1\\n    mIsDataEnabled=false\\n" > "{sd}/dumpsys_tel"
+    fi
+elif [ "$1" = "data" ] && [ "$2" = "enable" ]; then
+    if [ ! -f "{sd}/data_noop" ]; then
+        echo "1" > "{sd}/setting_global_mobile_data"
+        printf "mActiveDataSubId=2\\n  phoneId=0 subId=1 \\n  phoneId=1 subId=2 \\n  Phone Id=0\\n    mIsDataEnabled=false\\n  Phone Id=1\\n    mIsDataEnabled=true\\n" > "{sd}/dumpsys_tel"
+    fi
 fi
 ''')
         self._mk_mock("cmd", f'''
@@ -135,19 +159,47 @@ if [ "$1" = "power" ] && [ "$2" = "set-mode" ]; then
         printf "Battery saver state machine:\\n  Enabled=false\\n" > "{sd}/dumpsys_power_bs"
     fi
     cat "{sd}/dumpsys_power_base" "{sd}/dumpsys_power_bs" > "{sd}/dumpsys_power" 2>/dev/null || true
+elif [ "$1" = "connectivity" ] && [ "$2" = "airplane-mode" ]; then
+    if [ ! -f "{sd}/airplane_noop" ]; then
+        if [ "$3" = "enable" ]; then echo "1" > "{sd}/setting_global_airplane_mode_on"; else echo "0" > "{sd}/setting_global_airplane_mode_on"; fi
+    fi
+elif [ "$1" = "nfc" ] && [ "$2" = "help" ]; then
+    if [ -f "{sd}/nfc_noop" ]; then
+        echo "No shell command implementation."
+    else
+        echo "NFC commands: enable-nfc disable-nfc"
+    fi
 elif [ "$1" = "nfc" ] && [ "$2" = "disable-nfc" ]; then
-    if [ -f "{sd}/nfc_bounce_once" ]; then
+    if [ -f "{sd}/nfc_noop" ]; then
+        echo "No shell command implementation."
+        exit 0
+    elif [ -f "{sd}/nfc_bounce_once" ]; then
         rm -f "{sd}/nfc_bounce_once"
         echo "mState=on" > "{sd}/dumpsys_nfc"
     else
         echo "mState=off" > "{sd}/dumpsys_nfc"
     fi
+elif [ "$1" = "nfc" ] && [ "$2" = "disable" ]; then
+    if [ -f "{sd}/nfc_noop" ]; then
+        echo "No shell command implementation."
+        exit 0
+    fi
+    echo "mState=off" > "{sd}/dumpsys_nfc"
 elif [ "$1" = "nfc" ] && [ "$2" = "enable-nfc" ]; then
     echo "mState=on" > "{sd}/dumpsys_nfc"
 elif [ "$1" = "sensor_privacy" ]; then
     target_sensor="$4"
     if [ "$2" = "enable" ]; then new_st="1"; else new_st="2"; fi
     echo "$target_sensor:$new_st" >> "{sd}/sensor_changes"
+    if [ ! -f "{sd}/sensor_noop" ]; then
+        if [ "$target_sensor" = "microphone" ]; then sid=1; else sid=2; fi
+        awk -v sid="$sid" -v nst="$new_st" '
+            /user_id=0([^0-9]|$)/ {{ inu=1 }}
+            inu && $0 ~ ("sensor=" sid "([^0-9]|$)") {{ ins=1 }}
+            inu && ins && /state_type=/ {{ sub(/state_type=[0-9]+/, "state_type=" nst); ins=0 }}
+            {{ print }}
+        ' "{sd}/dumpsys_sensor" > "{sd}/dumpsys_sensor.tmp" && mv -f "{sd}/dumpsys_sensor.tmp" "{sd}/dumpsys_sensor"
+    fi
 fi
 ''')
 
@@ -232,6 +284,7 @@ fi
         env["PF_LOG"] = to_posix(self.pf_log_path)
         env["PF_LOCKDIR"] = to_posix(self.pf_lockdir)
         env["PF_GEN_FILE"] = to_posix(self.pf_gen_file)
+        env["PF_PENDING_FILE"] = to_posix(self.pf_pending_file)
         env["PF_SLEEP_CMD"] = "true"
         env["TMPDIR"] = to_posix(self.tmp)
         if extra_env:
@@ -400,11 +453,20 @@ fi
     def test_11_tasker_xml_integrity(self):
         root = ET.parse(XML_PATH).getroot()
         self.assertEqual(root.tag, "TaskerData")
-        self.assertEqual(list(root)[0].tag, "Project")
+        proj = list(root)[0]
+        self.assertEqual(proj.tag, "Project")
         self.assertEqual(root.attrib.get("tv"), "6.7.9")
 
-        task_ids = {t.findtext("id") for t in root.findall("Task")}
-        for prof in root.findall("Profile"):
+        profiles = root.findall("Profile")
+        tasks = root.findall("Task")
+        prof_ids = {p.findtext("id") for p in profiles}
+        task_ids = {t.findtext("id") for t in tasks}
+        proj_pids = set(filter(None, (proj.findtext("pids") or "").split(",")))
+        proj_tids = set(filter(None, (proj.findtext("tids") or "").split(",")))
+        self.assertEqual(proj_pids, prof_ids)
+        self.assertEqual(proj_tids, task_ids)
+
+        for prof in profiles:
             mid0 = prof.findtext("mid0")
             mid1 = prof.findtext("mid1")
             if mid0:
@@ -414,8 +476,8 @@ fi
 
         ev_codes = {e.findtext("code") for e in root.findall(".//Profile/Event")}
         st_codes = {s.findtext("code") for s in root.findall(".//Profile/State")}
-        self.assertTrue({"210", "1000", "208", "599"}.issubset(ev_codes))
-        self.assertTrue({"3", "10"}.issubset(st_codes))
+        self.assertTrue({"210", "1000", "208", "599", "2075"}.issubset(ev_codes))
+        self.assertTrue({"3", "10", "160"}.issubset(st_codes))
 
         watch_intents = {
             e.findtext("./Str[@sr='arg0']")
@@ -433,6 +495,14 @@ fi
             },
         )
 
+        # Custom Setting mobile_data watcher
+        cs_ev = root.find(".//Profile[nme='PF_WatchData']/Event[code='2075']")
+        self.assertIsNotNone(cs_ev)
+        self.assertEqual(cs_ev.find("./Int[@sr='arg0']").attrib.get("val"), "0")
+        self.assertEqual(cs_ev.findtext("./Str[@sr='arg1']"), "mobile_data")
+        self.assertEqual(cs_ev.findtext("./Str[@sr='arg2']"), "1")
+
+        # QS tile slot #2 (arg0=1)
         qs_actions = root.findall(".//Action[code='162']")
         self.assertEqual(len(qs_actions), 3)
         for act in qs_actions:
@@ -440,10 +510,32 @@ fi
             self.assertIsNotNone(arg0)
             self.assertEqual(arg0.attrib.get("val"), "1")
 
-        for act in root.findall(".//Action[code='123']"):
-            arg8 = act.find("./Int[@sr='arg8']")
-            self.assertIsNotNone(arg8)
-            self.assertEqual(arg8.attrib.get("val"), "1")
+        # All Run Shell (123) must live inside PF_RunShell with both Root and Shizuku branches
+        tasks_by_name = {t.findtext("nme"): t for t in tasks}
+        run_shell_task = tasks_by_name["PF_RunShell"]
+        sh_in_helper = run_shell_task.findall(".//Action[code='123']")
+        self.assertEqual(len(sh_in_helper), 2)
+        modes = {
+            (
+                a.find("./Int[@sr='arg2']").attrib.get("val"),
+                a.find("./Int[@sr='arg8']").attrib.get("val"),
+            )
+            for a in sh_in_helper
+        }
+        self.assertEqual(modes, {("1", "0"), ("0", "1")})
+        self.assertIsNotNone(run_shell_task.find(".//Action[code='126']"))
+        self.assertEqual(len(root.findall(".//Action[code='123']")), 2)
+
+        # PF_ApplyNative must cover all 7 native switch codes with <se>false</se>
+        apply_native = tasks_by_name["PF_ApplyNative"]
+        native_codes = {"425", "294", "433", "905", "317", "333", "175"}
+        found_native = set()
+        for act in apply_native.findall("Action"):
+            c = act.findtext("code")
+            if c in native_codes:
+                found_native.add(c)
+                self.assertEqual(act.findtext("se"), "false", f"Missing <se>false</se> on code {c}")
+        self.assertEqual(found_native, native_codes)
 
     def test_12_oppo_android13_real_dumpsys_formats(self):
         # Empty sensor_privacy (header only, never toggled) -> default allowed (enabled)
@@ -613,6 +705,108 @@ fi
         r = self.run_script("status")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("bluetooth=enabled", r.stdout)
+
+    def test_17_readback_noop_does_not_claim_ownership(self):
+        # Reproduce ColorOS 13: cmd nfc disable-nfc returns rc=0 with no-op, sensor_privacy ignores toggle
+        (self.state_dir / "nfc_noop").write_text("1", encoding="utf-8")
+        (self.state_dir / "sensor_noop").write_text("1", encoding="utf-8")
+        self.write_conf(
+            "ACTION_MODE=shell\n"
+            "CAMERA_DISABLE_ON_LOCK=1\n"
+            "MIC_DISABLE_ON_LOCK=1\n"
+            "MIC_ONLY_IF_UNUSED=0\n"
+            "NFC_DISABLE_ON_LOCK=1\n"
+            "NFC_AUTO_RETRY=0\n"
+        )
+        r1 = self.run_script("lock-sensors")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        r2 = self.run_script("lock")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        st = self.pf_state_path.read_text(encoding="utf-8")
+        self.assertIn("BY_APP_CAMERA=0", st)
+        self.assertIn("BY_APP_MIC=0", st)
+        self.assertIn("BY_APP_NFC=0", st)
+
+    def test_18_native_plan_commit_skips_shell_and_falls_back(self):
+        self.write_conf(
+            "ACTION_MODE=native\n"
+            "WIFI_DISABLE_ON_LOCK=1\nWIFI_ONLY_IF_UNUSED=0\n"
+            "NFC_DISABLE_ON_LOCK=1\nNFC_AUTO_RETRY=0\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\n"
+        )
+        # 1) plan-lock emits MODE=native without executing any mutating shell commands
+        rp = self.run_script("plan-lock")
+        self.assertEqual(rp.returncode, 0, rp.stderr)
+        self.assertIn("MODE=native", rp.stdout)
+        self.assertIn("WIFI=disable", rp.stdout)
+        self.assertIn("NFC=disable", rp.stdout)
+        self.assertIn("BATTERY_SAVER=enable", rp.stdout)
+        self.assertEqual(self.read_calls().strip(), "")
+
+        # 2) Simulate Tasker native succeeding on Wi-Fi only; NFC still enabled
+        (self.state_dir / "dumpsys_wifi").write_text("Wi-Fi is disabled\n", encoding="utf-8")
+        rc = self.run_script("commit-lock")
+        self.assertEqual(rc.returncode, 0, rc.stderr)
+        calls = self.read_calls()
+        self.assertNotIn("svc wifi disable", calls)
+        self.assertIn("cmd nfc disable-nfc", calls)
+        st = self.pf_state_path.read_text(encoding="utf-8")
+        self.assertIn("BY_APP_WIFI=1", st)
+        self.assertIn("BY_APP_NFC=1", st)
+        self.assertIn("BY_APP_BATTERY_SAVER=1", st)
+
+        # 3) Interrupted lock reconciliation on unlock
+        (self.state_dir / "dumpsys_wifi").write_text("Wi-Fi is enabled\n", encoding="utf-8")
+        self.pf_state_path.write_text("BY_APP_WIFI=0\n", encoding="utf-8")
+        rp2 = self.run_script("plan-lock")
+        self.assertIn("WIFI=disable", rp2.stdout)
+        # Native flipped Wi-Fi off, then unlock cancels before commit-lock
+        (self.state_dir / "dumpsys_wifi").write_text("Wi-Fi is disabled\n", encoding="utf-8")
+        self.calls_log.unlink(missing_ok=True)
+        ru_plan = self.run_script("plan-unlock")
+        self.assertIn("WIFI=enable", ru_plan.stdout)
+        ru_commit = self.run_script("commit-unlock")
+        self.assertEqual(ru_commit.returncode, 0, ru_commit.stderr)
+        self.assertIn("svc wifi enable", self.read_calls())
+        self.assertIn("BY_APP_WIFI=0", self.pf_state_path.read_text(encoding="utf-8"))
+
+        # 4) ACTION_MODE=shell skips native plan
+        self.write_conf("ACTION_MODE=shell\n")
+        rs = self.run_script("plan-lock")
+        self.assertEqual(rs.stdout.strip(), "MODE=shell")
+
+    def test_19_doctor_readonly_report_and_uninit_tasker_vars(self):
+        (self.state_dir / "dumpsys_pkg_net.dinglisch.android.taskerm").write_text(
+            "Package [net.dinglisch.android.taskerm]\n"
+            "  android.permission.WRITE_SECURE_SETTINGS: granted=false\n",
+            encoding="utf-8",
+        )
+        (self.state_dir / "dumpsys_pkg_io.github.dorumrr.privacyflip").write_text(
+            "Package [io.github.dorumrr.privacyflip]\n"
+            "  enabled=3\n",
+            encoding="utf-8",
+        )
+        r = self.run_script("doctor")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("PRIVILEGE_BACKEND=", r.stdout)
+        self.assertIn("SENSOR_PRIVACY_PROBE=populated", r.stdout)
+        self.assertIn("NFC_CMD_PROBE=cmd_nfc_v35", r.stdout)
+        self.assertIn("TASKER_WRITE_SECURE_SETTINGS=denied", r.stdout)
+        self.assertIn("LEGACY_PRIVACYFLIP_CONFLICT=disabled_safe", r.stdout)
+        # Only read-only `cmd nfc help` is allowed; no mutating commands
+        non_readonly = [ln for ln in self.read_calls().splitlines() if ln.strip() and ln.strip() != "cmd nfc help"]
+        self.assertEqual(non_readonly, [], f"Unexpected mutating calls from doctor: {non_readonly}")
+
+        # Uninitialized literal Tasker variables must fall back to dumpsys wifi
+        r2 = self.run_script(
+            "status",
+            extra_env={
+                "PF_ENV_WIFI_SSID": "%PF_WIFI_SSID",
+                "PF_ENV_WIFI_CONN": "%PF_WIFI_CONN",
+            },
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("ssid=HomeWiFi", r2.stdout)
 
 
 if __name__ == "__main__":
