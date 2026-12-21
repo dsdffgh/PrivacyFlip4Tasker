@@ -58,6 +58,14 @@
 python .\tests\run_tests.py
 ```
 
+## 已测试设备与平台差异
+
+- **Pixel 9（Android 15/16，Shizuku）**：已完成部署、`status` 解析验证与 Tasker `PF_Status` 任务实机运行。
+- **OPPO PFEM10（Android 13 / ColorOS 13，ADB shell 隔离测试）**：
+  - `status` 全部 9 项状态、双卡回退（`mIsDataEnabled=[Z@...` → `mobile_data<subId>`）、空 `sensor_privacy` 默认 `enabled`、`AudioModeInfo` 字符串枚举、活跃播放器 `PlaybackActivityMonitor`、世代号 supersede 与 `BY_APP_*` 解锁保护均验证通过。
+  - 蓝牙 `svc bluetooth disable/enable` 可正常切换（状态切换有约 2 秒过渡）。
+  - **ColorOS 限制**：未开启开发者选项「禁止权限监控」时，`settings put secure location_mode` 会抛出 `WRITE_SECURE_SETTINGS` 权限拒绝；`cmd nfc` 返回 `No shell command implementation` 且 `svc nfc disable` 会被系统 `Killed`。
+
 ## 许可协议
 
 本项目遵循 [MIT License](LICENSE)，设计思路与部分状态解析规则参考自 [dorumrr/privacyFlip](https://github.com/dorumrr/privacyFlip)（Copyright (c) 2025 Doru Moraru）。
