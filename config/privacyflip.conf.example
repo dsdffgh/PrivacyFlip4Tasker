@@ -8,6 +8,11 @@ ENABLED=1
 # Note: Dhizuku requires Java Device Owner Binder APIs and cannot run from pure shell.
 PRIVILEGE_BACKEND="auto"
 
+# Execution priority: native | shell
+# native: Tasker runs native switch actions first, then shell verifies read-back and falls back via Shizuku/Root if needed.
+# shell: execute all toggles directly through shell (Shizuku or Root depending on PRIVILEGE_BACKEND / Tasker %PF_USE_ROOT).
+ACTION_MODE="native"
+
 # Keep Off While Locked (opt-in, matches upstream ReblockWatcher behavior)
 KEEP_OFF_WHILE_LOCKED=0
 MAX_REBLOCKS_PER_LOCK=5
