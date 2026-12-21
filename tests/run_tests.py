@@ -57,6 +57,25 @@ if [ "$1" = "ro.build.version.sdk" ]; then
     cat "{sd}/sdk" 2>/dev/null || echo "35"
 fi
 ''')
+        self._mk_mock("id", f'''
+if [ "$1" = "-u" ]; then
+    cat "{sd}/mock_uid" 2>/dev/null || echo "2000"
+else
+    echo "uid=2000(shell)"
+fi
+''')
+        self._mk_mock("su", f'''
+if [ -f "{sd}/su_available" ] && [ "$1" = "-c" ]; then
+    if [ "$2" = "id -u" ]; then
+        echo "0"
+    else
+        echo "su $2" >> "{clog}"
+        sh -c "$2"
+    fi
+else
+    exit 1
+fi
+''')
         self._mk_mock("dumpsys", f'''
 svc="$1"
 echo "$svc" >> "{dlog}"
@@ -373,7 +392,7 @@ fi
     def test_10_log_rotation_trims_file(self):
         self.pf_log_path.write_text("".join(f"line {i}\n" for i in range(350)), encoding="utf-8")
         self.write_conf("DEBUG_LOG=1\nMAX_LOG_LINES=300\n")
-        r = self.run_script("toggle")
+        r = self.run_script("toggle", extra_env={"PF_ENV_LOCKED": "0"})
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = self.pf_log_path.read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(lines), 205)
@@ -395,8 +414,31 @@ fi
 
         ev_codes = {e.findtext("code") for e in root.findall(".//Profile/Event")}
         st_codes = {s.findtext("code") for s in root.findall(".//Profile/State")}
-        self.assertTrue({"210", "1000", "208"}.issubset(ev_codes))
+        self.assertTrue({"210", "1000", "208", "599"}.issubset(ev_codes))
         self.assertTrue({"3", "10"}.issubset(st_codes))
+
+        watch_intents = {
+            e.findtext("./Str[@sr='arg0']")
+            for e in root.findall(".//Profile/Event[code='599']")
+        }
+        self.assertEqual(
+            watch_intents,
+            {
+                "android.net.wifi.WIFI_STATE_CHANGED",
+                "android.bluetooth.adapter.action.STATE_CHANGED",
+                "android.location.PROVIDERS_CHANGED",
+                "android.nfc.action.ADAPTER_STATE_CHANGED",
+                "android.intent.action.AIRPLANE_MODE",
+                "android.os.action.POWER_SAVE_MODE_CHANGED",
+            },
+        )
+
+        qs_actions = root.findall(".//Action[code='162']")
+        self.assertEqual(len(qs_actions), 3)
+        for act in qs_actions:
+            arg0 = act.find("./Int[@sr='arg0']")
+            self.assertIsNotNone(arg0)
+            self.assertEqual(arg0.attrib.get("val"), "1")
 
         for act in root.findall(".//Action[code='123']"):
             arg8 = act.find("./Int[@sr='arg8']")
@@ -457,6 +499,109 @@ fi
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn("microphone=enabled (in_use=no)", r2.stdout)
         self.assertIn("media_playing=no", r2.stdout)
+
+    def test_13_privilege_backend_detection_and_check(self):
+        # uid=0 -> root
+        (self.state_dir / "mock_uid").write_text("0\n", encoding="utf-8")
+        r = self.run_script("check-privilege")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("BACKEND=root", r.stdout)
+        self.assertIn("PRIVILEGE_OK=1", r.stdout)
+
+        # uid=10123 + su available -> root-su
+        (self.state_dir / "mock_uid").write_text("10123\n", encoding="utf-8")
+        (self.state_dir / "su_available").write_text("1", encoding="utf-8")
+        r = self.run_script("check-privilege")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("BACKEND=root-su", r.stdout)
+
+        # uid=2000 without su -> shizuku
+        (self.state_dir / "su_available").unlink()
+        (self.state_dir / "mock_uid").write_text("2000\n", encoding="utf-8")
+        r = self.run_script("check-privilege")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("BACKEND=shizuku", r.stdout)
+
+        # uid=10123 without su -> none (exit 1)
+        (self.state_dir / "mock_uid").write_text("10123\n", encoding="utf-8")
+        r = self.run_script("check-privilege")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("BACKEND=none", r.stdout)
+        self.assertIn("PRIVILEGE_OK=0", r.stdout)
+
+        # Explicit direct backend
+        self.write_conf('PRIVILEGE_BACKEND="direct"\n')
+        r = self.run_script("check-privilege")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("BACKEND=direct", r.stdout)
+
+    def test_14_reblock_watcher_respects_ownership_and_cap(self):
+        # Owned NFC turned back on while locked, unowned Wi-Fi turned on -> only NFC re-disabled
+        self.write_conf(
+            "ENABLED=1\n"
+            "KEEP_OFF_WHILE_LOCKED=1\n"
+            "MAX_REBLOCKS_PER_LOCK=5\n"
+            "WIFI_DISABLE_ON_LOCK=1\n"
+            "WIFI_ONLY_IF_UNUSED=0\n"
+            "NFC_DISABLE_ON_LOCK=1\n"
+            "NFC_AUTO_RETRY=0\n"
+        )
+        self.pf_state_path.write_text("BY_APP_WIFI=0\nBY_APP_NFC=1\nREBLOCK_RUNS=0\n", encoding="utf-8")
+        r = self.run_script("reblock")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.read_calls()
+        self.assertIn("cmd nfc disable-nfc", calls)
+        self.assertNotIn("svc wifi disable", calls)
+        self.assertIn("REBLOCK_RUNS=1", self.pf_state_path.read_text(encoding="utf-8"))
+
+        # Reached cap -> skipped
+        (self.state_dir / "dumpsys_nfc").write_text("mState=on\n", encoding="utf-8")
+        self.pf_state_path.write_text("BY_APP_NFC=1\nREBLOCK_RUNS=5\n", encoding="utf-8")
+        self.calls_log.unlink(missing_ok=True)
+        r2 = self.run_script("reblock")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(self.read_calls().strip(), "")
+
+        # Disabled flag KEEP_OFF_WHILE_LOCKED=0 -> skipped
+        self.write_conf("ENABLED=1\nKEEP_OFF_WHILE_LOCKED=0\nNFC_DISABLE_ON_LOCK=1\n")
+        self.pf_state_path.write_text("BY_APP_NFC=1\nREBLOCK_RUNS=0\n", encoding="utf-8")
+        self.calls_log.unlink(missing_ok=True)
+        r3 = self.run_script("reblock")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(self.read_calls().strip(), "")
+
+        # Unlock resets REBLOCK_RUNS to 0
+        self.pf_state_path.write_text("BY_APP_NFC=0\nREBLOCK_RUNS=4\n", encoding="utf-8")
+        r4 = self.run_script("unlock")
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        self.assertIn("REBLOCK_RUNS=0", self.pf_state_path.read_text(encoding="utf-8"))
+
+    def test_15_tile_state_and_lockscreen_toggle_guard(self):
+        # ENABLED=1 + shizuku -> active
+        self.write_conf("ENABLED=1\n")
+        (self.state_dir / "mock_uid").write_text("2000\n", encoding="utf-8")
+        self.assertEqual(self.run_script("tile-state").stdout.strip(), "active")
+
+        # ENABLED=1 + no privilege -> unavailable
+        (self.state_dir / "mock_uid").write_text("10123\n", encoding="utf-8")
+        self.assertEqual(self.run_script("tile-state").stdout.strip(), "unavailable")
+
+        # ENABLED=0 -> inactive regardless of privilege
+        self.write_conf("ENABLED=0\n")
+        self.assertEqual(self.run_script("tile-state").stdout.strip(), "inactive")
+
+        # Lock-screen toggle guard: cannot disable while locked, CAN enable while locked
+        self.write_conf("ENABLED=1\n")
+        r_block = self.run_script("toggle", "--locked")
+        self.assertEqual(r_block.returncode, 1)
+        self.assertIn("LOCKED", r_block.stdout)
+        self.assertIn("ENABLED=1", self.conf_path.read_text(encoding="utf-8"))
+
+        self.write_conf("ENABLED=0\n")
+        r_enable = self.run_script("toggle", "--locked")
+        self.assertEqual(r_enable.returncode, 0, r_enable.stderr)
+        self.assertIn("ON", r_enable.stdout)
+        self.assertIn("ENABLED=1", self.conf_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
