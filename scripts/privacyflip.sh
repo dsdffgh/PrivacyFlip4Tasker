@@ -2154,6 +2154,104 @@ cmd_tile_state() {
     fi
 }
 
+cmd_doctor() {
+    _sdk=$(get_sdk_int)
+    _uid=$(id -u 2>/dev/null | tr -d '\r ')
+    _su_bin=$(command -v su 2>/dev/null || true)
+    [ -z "$_su_bin" ] && _su_bin="none"
+    _conf_exists="no"
+    [ -f "$PF_CONF" ] && _conf_exists="yes"
+    _state_exists="no"
+    [ -f "$PF_STATE" ] && _state_exists="yes"
+    _lock_present="no"
+    [ -d "$PF_LOCKDIR" ] && _lock_present="yes"
+
+    # Non-mutating dumpsys readability check
+    _empty_svcs=""
+    for _svc in wifi bluetooth_manager telephony.registry nfc sensor_privacy power window activity tethering appops audio; do
+        _f=$(cached_dumpsys "$_svc")
+        if [ ! -s "$_f" ]; then
+            if [ -z "$_empty_svcs" ]; then
+                _empty_svcs="$_svc"
+            else
+                _empty_svcs="$_empty_svcs,$_svc"
+            fi
+        fi
+    done
+    if [ -z "$_empty_svcs" ]; then
+        _dumpsys_check="ok"
+    else
+        _dumpsys_check="empty:$_empty_svcs"
+    fi
+
+    # sensor_privacy probe
+    _spf=$(cached_dumpsys sensor_privacy)
+    if grep -q 'user_id=0' "$_spf" 2>/dev/null && grep -q 'state_type=' "$_spf" 2>/dev/null; then
+        _sp_probe="populated"
+    elif grep -q 'SENSOR PRIVACY MANAGER STATE' "$_spf" 2>/dev/null; then
+        _sp_probe="header_only (default allowed; shell toggle may be restricted on this ROM)"
+    else
+        _sp_probe="empty"
+    fi
+
+    # NFC shell command probe (read-only help)
+    _nfc_help=$(cmd nfc help 2>&1 || true)
+    case "$_nfc_help" in
+        *"enable-nfc"*|*"disable-nfc"*) _nfc_probe="cmd_nfc_v35" ;;
+        *"No shell command implementation"*) _nfc_probe="no_shell_impl" ;;
+        *) _nfc_probe="legacy_or_other" ;;
+    esac
+
+    # Location read
+    _loc_val=$(settings get secure location_mode 2>/dev/null | tr -d '\r ')
+    [ -z "$_loc_val" ] && _loc_val="unknown"
+
+    # Tasker WRITE_SECURE_SETTINGS check
+    _tasker_pkg=$(dumpsys package net.dinglisch.android.taskerm 2>/dev/null || true)
+    if [ -z "$_tasker_pkg" ] || ! echo "$_tasker_pkg" | grep -q 'Package \[net.dinglisch.android.taskerm\]'; then
+        _tasker_wss="not_installed"
+    elif echo "$_tasker_pkg" | grep -q 'android.permission.WRITE_SECURE_SETTINGS: granted=true'; then
+        _tasker_wss="granted"
+    else
+        _tasker_wss="denied (grant: adb shell pm grant net.dinglisch.android.taskerm android.permission.WRITE_SECURE_SETTINGS)"
+    fi
+
+    # Tasker Settings helper app check (needed for native Wi-Fi on Android 10+)
+    _ts_pkg=$(pm list packages com.joaomgcd.taskersettings 2>/dev/null | tr -d '\r ')
+    case "$_ts_pkg" in
+        *"package:com.joaomgcd.taskersettings"*) _ts_state="installed" ;;
+        *) _ts_state="not_installed (optional; Shizuku/Root fallback handles Wi-Fi)" ;;
+    esac
+
+    # Legacy original PrivacyFlip conflict check
+    _legacy_pkg=$(dumpsys package io.github.dorumrr.privacyflip 2>/dev/null || true)
+    if [ -z "$_legacy_pkg" ] || ! echo "$_legacy_pkg" | grep -q 'Package \[io.github.dorumrr.privacyflip\]'; then
+        _legacy_state="absent"
+    elif echo "$_legacy_pkg" | grep -Eq 'enabled=(2|3|4)([^0-9]|$)'; then
+        _legacy_state="disabled_safe"
+    else
+        _legacy_state="WARNING_ENABLED (freeze or uninstall original app to avoid radio conflicts)"
+    fi
+
+    cat <<EOF
+SDK_INT=$_sdk
+UID=${_uid:-unknown}
+PRIVILEGE_BACKEND=$PRIVILEGE_BACKEND (active=$(detect_backend))
+SU_BIN=$_su_bin
+ACTION_MODE=$ACTION_MODE (effective=$(effective_action_mode))
+CONFIG_FILE=$PF_CONF (exists=$_conf_exists, ENABLED=$ENABLED, KEEP_OFF_WHILE_LOCKED=$KEEP_OFF_WHILE_LOCKED)
+STATE_FILE=$PF_STATE (exists=$_state_exists)
+LOCK_DIR=$PF_LOCKDIR (present=$_lock_present)
+DUMPSYS_CHECK=$_dumpsys_check
+SENSOR_PRIVACY_PROBE=$_sp_probe
+NFC_CMD_PROBE=$_nfc_probe
+LOCATION_SETTING_READ=$_loc_val
+TASKER_WRITE_SECURE_SETTINGS=$_tasker_wss
+TASKER_SETTINGS_APP=$_ts_state
+LEGACY_PRIVACYFLIP_CONFLICT=$_legacy_state
+EOF
+}
+
 cmd_status() {
     _ssid=$(get_wifi_ssid || true)
     _ssid_exempt="no"
@@ -2235,9 +2333,10 @@ case "$_cmd" in
     toggle) cmd_toggle ;;
     tile-state) cmd_tile_state ;;
     status) cmd_status ;;
+    doctor) cmd_doctor ;;
     check-privilege) cmd_check_privilege ;;
     *)
-        echo "Usage: $0 {lock-sensors|lock|plan-lock|commit-lock|unlock|plan-unlock|commit-unlock|reblock|plan-reblock|commit-reblock|toggle|tile-state|status|check-privilege} [--gen <N>] [--locked]" >&2
+        echo "Usage: $0 {lock-sensors|lock|plan-lock|commit-lock|unlock|plan-unlock|commit-unlock|reblock|plan-reblock|commit-reblock|toggle|tile-state|status|doctor|check-privilege} [--gen <N>] [--locked]" >&2
         exit 2
         ;;
 esac
