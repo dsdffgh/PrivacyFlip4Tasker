@@ -1,0 +1,72 @@
+# PrivacyFlip4Tasker configuration template (POSIX sh compatible)
+# Copy to /sdcard/Tasker/configs/privacyflip.conf on your Android device.
+
+# Global master switch (1 = enabled, 0 = disabled)
+ENABLED=1
+
+# Delays in seconds
+LOCK_DELAY=10
+UNLOCK_DELAY=0
+
+# Debug logging to /sdcard/Tasker/log/privacyflip.log (1 = enabled, 0 = disabled)
+DEBUG_LOG=1
+
+# Comma-separated foreground app package names that skip all lock actions
+# Example: "com.google.android.apps.maps,com.urbandroid.sleep"
+EXEMPT_APPS="com.urbandroid.sleep,com.catalinagroup.callrecorder,com.google.android.apps.recorder"
+
+# Comma-separated Wi-Fi SSIDs that should NOT be disabled on lock
+# Useful to keep Home/Work Wi-Fi connected so other Tasker profiles do not misfire
+WIFI_EXEMPT_SSIDS=""
+
+# --- Wi-Fi ---
+WIFI_DISABLE_ON_LOCK=1
+WIFI_ENABLE_ON_UNLOCK=1
+WIFI_ONLY_IF_UNUSED=1
+WIFI_ONLY_IF_NOT_ENABLED=1
+
+# --- Bluetooth ---
+BT_DISABLE_ON_LOCK=1
+BT_ENABLE_ON_UNLOCK=1
+BT_ONLY_IF_UNUSED=1
+BT_ONLY_IF_NOT_ENABLED=1
+
+# --- Mobile Data ---
+DATA_DISABLE_ON_LOCK=0
+DATA_ENABLE_ON_UNLOCK=0
+DATA_ONLY_IF_UNUSED=1
+DATA_ONLY_IF_NOT_ENABLED=1
+
+# --- Location ---
+LOCATION_DISABLE_ON_LOCK=1
+LOCATION_ENABLE_ON_UNLOCK=1
+LOCATION_ONLY_IF_UNUSED=1
+LOCATION_ONLY_IF_NOT_ENABLED=1
+
+# --- NFC ---
+NFC_DISABLE_ON_LOCK=1
+NFC_ENABLE_ON_UNLOCK=1
+NFC_AUTO_RETRY=1
+NFC_ONLY_IF_NOT_ENABLED=1
+
+# --- Camera (Android 12+ sensor privacy) ---
+CAMERA_DISABLE_ON_LOCK=1
+CAMERA_ENABLE_ON_UNLOCK=1
+CAMERA_ONLY_IF_NOT_ENABLED=1
+
+# --- Microphone (Android 12+ sensor privacy) ---
+# Disabled by default to avoid interrupting background/evidence/sleep recordings
+MIC_DISABLE_ON_LOCK=0
+MIC_ENABLE_ON_UNLOCK=0
+MIC_ONLY_IF_UNUSED=1
+MIC_ONLY_IF_NOT_ENABLED=1
+
+# --- Airplane Mode (protection mode, opt-in) ---
+AIRPLANE_ENABLE_ON_LOCK=0
+AIRPLANE_DISABLE_ON_UNLOCK=0
+AIRPLANE_ONLY_IF_BY_APP=1
+
+# --- Battery Saver (protection mode, opt-in) ---
+BATTERY_SAVER_ENABLE_ON_LOCK=1
+BATTERY_SAVER_DISABLE_ON_UNLOCK=1
+BATTERY_SAVER_ONLY_IF_BY_APP=1
