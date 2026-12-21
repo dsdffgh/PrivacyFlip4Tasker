@@ -2487,6 +2487,275 @@ by_app=wifi:$BY_APP_WIFI,bt:$BY_APP_BT,data:$BY_APP_DATA,loc:$BY_APP_LOCATION,nf
 EOF
 }
 
+# ---------- Interactive config subcommands (for Tasker PF_Settings) ----------
+_onoff() {
+    if [ "$1" = "1" ]; then
+        echo "[ON]"
+    else
+        echo "[OFF]"
+    fi
+}
+
+_csv_preview() {
+    if [ -z "$1" ]; then
+        echo "(empty)"
+    else
+        echo "$1" | tr ',' '|' | sed 's/|/ | /g'
+    fi
+}
+
+_sanitize_conf_val() {
+    printf '%s' "$1" | tr -d '\r\n"`$;' | tr -d "'"
+}
+
+_conf_key_type() {
+    case "$1" in
+        ENABLED|KEEP_OFF_WHILE_LOCKED|DEBUG_LOG|RESTORE_ONLY_IF_BY_APP|\
+        WIFI_DISABLE_ON_LOCK|WIFI_ENABLE_ON_UNLOCK|WIFI_ONLY_IF_UNUSED|WIFI_ONLY_IF_NOT_ENABLED|\
+        BT_DISABLE_ON_LOCK|BT_ENABLE_ON_UNLOCK|BT_ONLY_IF_UNUSED|BT_ONLY_IF_NOT_ENABLED|\
+        DATA_DISABLE_ON_LOCK|DATA_ENABLE_ON_UNLOCK|DATA_ONLY_IF_UNUSED|DATA_ONLY_IF_NOT_ENABLED|\
+        LOCATION_DISABLE_ON_LOCK|LOCATION_ENABLE_ON_UNLOCK|LOCATION_ONLY_IF_UNUSED|LOCATION_ONLY_IF_NOT_ENABLED|\
+        NFC_DISABLE_ON_LOCK|NFC_ENABLE_ON_UNLOCK|NFC_AUTO_RETRY|NFC_ONLY_IF_NOT_ENABLED|\
+        CAMERA_DISABLE_ON_LOCK|CAMERA_ENABLE_ON_UNLOCK|CAMERA_ONLY_IF_NOT_ENABLED|\
+        MIC_DISABLE_ON_LOCK|MIC_ENABLE_ON_UNLOCK|MIC_ONLY_IF_UNUSED|MIC_ONLY_IF_NOT_ENABLED|\
+        AIRPLANE_ENABLE_ON_LOCK|AIRPLANE_DISABLE_ON_UNLOCK|AIRPLANE_ONLY_IF_BY_APP|\
+        BATTERY_SAVER_ENABLE_ON_LOCK|BATTERY_SAVER_DISABLE_ON_UNLOCK|BATTERY_SAVER_ONLY_IF_BY_APP|BATTERY_SAVER_PAUSE_ALL_APPS)
+            echo "bool" ;;
+        LOCK_DELAY|UNLOCK_DELAY|MAX_LOG_LINES|MAX_REBLOCKS_PER_LOCK)
+            echo "int" ;;
+        ACTION_MODE)
+            echo "action_mode" ;;
+        PRIVILEGE_BACKEND)
+            echo "backend" ;;
+        EXEMPT_APPS|BATTERY_SAVER_EXEMPT_APPS|WIFI_EXEMPT_SSIDS)
+            echo "str" ;;
+        *)
+            echo "invalid" ;;
+    esac
+}
+
+_get_conf_val() {
+    case "$1" in
+        ENABLED) echo "$ENABLED" ;;
+        PRIVILEGE_BACKEND) echo "$PRIVILEGE_BACKEND" ;;
+        ACTION_MODE) echo "$ACTION_MODE" ;;
+        KEEP_OFF_WHILE_LOCKED) echo "$KEEP_OFF_WHILE_LOCKED" ;;
+        MAX_REBLOCKS_PER_LOCK) echo "$MAX_REBLOCKS_PER_LOCK" ;;
+        LOCK_DELAY) echo "$LOCK_DELAY" ;;
+        UNLOCK_DELAY) echo "$UNLOCK_DELAY" ;;
+        DEBUG_LOG) echo "$DEBUG_LOG" ;;
+        MAX_LOG_LINES) echo "$MAX_LOG_LINES" ;;
+        RESTORE_ONLY_IF_BY_APP) echo "$RESTORE_ONLY_IF_BY_APP" ;;
+        EXEMPT_APPS) echo "$EXEMPT_APPS" ;;
+        WIFI_EXEMPT_SSIDS) echo "$WIFI_EXEMPT_SSIDS" ;;
+        WIFI_DISABLE_ON_LOCK) echo "$WIFI_DISABLE_ON_LOCK" ;;
+        WIFI_ENABLE_ON_UNLOCK) echo "$WIFI_ENABLE_ON_UNLOCK" ;;
+        WIFI_ONLY_IF_UNUSED) echo "$WIFI_ONLY_IF_UNUSED" ;;
+        WIFI_ONLY_IF_NOT_ENABLED) echo "$WIFI_ONLY_IF_NOT_ENABLED" ;;
+        BT_DISABLE_ON_LOCK) echo "$BT_DISABLE_ON_LOCK" ;;
+        BT_ENABLE_ON_UNLOCK) echo "$BT_ENABLE_ON_UNLOCK" ;;
+        BT_ONLY_IF_UNUSED) echo "$BT_ONLY_IF_UNUSED" ;;
+        BT_ONLY_IF_NOT_ENABLED) echo "$BT_ONLY_IF_NOT_ENABLED" ;;
+        DATA_DISABLE_ON_LOCK) echo "$DATA_DISABLE_ON_LOCK" ;;
+        DATA_ENABLE_ON_UNLOCK) echo "$DATA_ENABLE_ON_UNLOCK" ;;
+        DATA_ONLY_IF_UNUSED) echo "$DATA_ONLY_IF_UNUSED" ;;
+        DATA_ONLY_IF_NOT_ENABLED) echo "$DATA_ONLY_IF_NOT_ENABLED" ;;
+        LOCATION_DISABLE_ON_LOCK) echo "$LOCATION_DISABLE_ON_LOCK" ;;
+        LOCATION_ENABLE_ON_UNLOCK) echo "$LOCATION_ENABLE_ON_UNLOCK" ;;
+        LOCATION_ONLY_IF_UNUSED) echo "$LOCATION_ONLY_IF_UNUSED" ;;
+        LOCATION_ONLY_IF_NOT_ENABLED) echo "$LOCATION_ONLY_IF_NOT_ENABLED" ;;
+        NFC_DISABLE_ON_LOCK) echo "$NFC_DISABLE_ON_LOCK" ;;
+        NFC_ENABLE_ON_UNLOCK) echo "$NFC_ENABLE_ON_UNLOCK" ;;
+        NFC_AUTO_RETRY) echo "$NFC_AUTO_RETRY" ;;
+        NFC_ONLY_IF_NOT_ENABLED) echo "$NFC_ONLY_IF_NOT_ENABLED" ;;
+        CAMERA_DISABLE_ON_LOCK) echo "$CAMERA_DISABLE_ON_LOCK" ;;
+        CAMERA_ENABLE_ON_UNLOCK) echo "$CAMERA_ENABLE_ON_UNLOCK" ;;
+        CAMERA_ONLY_IF_NOT_ENABLED) echo "$CAMERA_ONLY_IF_NOT_ENABLED" ;;
+        MIC_DISABLE_ON_LOCK) echo "$MIC_DISABLE_ON_LOCK" ;;
+        MIC_ENABLE_ON_UNLOCK) echo "$MIC_ENABLE_ON_UNLOCK" ;;
+        MIC_ONLY_IF_UNUSED) echo "$MIC_ONLY_IF_UNUSED" ;;
+        MIC_ONLY_IF_NOT_ENABLED) echo "$MIC_ONLY_IF_NOT_ENABLED" ;;
+        AIRPLANE_ENABLE_ON_LOCK) echo "$AIRPLANE_ENABLE_ON_LOCK" ;;
+        AIRPLANE_DISABLE_ON_UNLOCK) echo "$AIRPLANE_DISABLE_ON_UNLOCK" ;;
+        AIRPLANE_ONLY_IF_BY_APP) echo "$AIRPLANE_ONLY_IF_BY_APP" ;;
+        BATTERY_SAVER_ENABLE_ON_LOCK) echo "$BATTERY_SAVER_ENABLE_ON_LOCK" ;;
+        BATTERY_SAVER_DISABLE_ON_UNLOCK) echo "$BATTERY_SAVER_DISABLE_ON_UNLOCK" ;;
+        BATTERY_SAVER_ONLY_IF_BY_APP) echo "$BATTERY_SAVER_ONLY_IF_BY_APP" ;;
+        BATTERY_SAVER_EXEMPT_APPS) echo "$BATTERY_SAVER_EXEMPT_APPS" ;;
+        BATTERY_SAVER_PAUSE_ALL_APPS) echo "$BATTERY_SAVER_PAUSE_ALL_APPS" ;;
+        *) echo "" ;;
+    esac
+}
+
+_write_conf_kv() {
+    _wk="$1"
+    _wv=$(_sanitize_conf_val "${2:-}")
+    _wt=$(_conf_key_type "$_wk")
+    case "$_wt" in
+        invalid)
+            echo "ERR|invalid key: $_wk" >&2
+            return 2
+            ;;
+        bool)
+            if [ "$_wv" != "0" ] && [ "$_wv" != "1" ]; then
+                echo "ERR|$_wk expects 0 or 1" >&2
+                return 2
+            fi
+            _line_out="${_wk}=${_wv}"
+            ;;
+        int)
+            case "$_wv" in
+                ''|*[!0-9]*)
+                    echo "ERR|$_wk expects a non-negative integer" >&2
+                    return 2
+                    ;;
+            esac
+            _line_out="${_wk}=${_wv}"
+            ;;
+        action_mode)
+            if [ "$_wv" != "native" ] && [ "$_wv" != "shell" ]; then
+                echo "ERR|ACTION_MODE expects native or shell" >&2
+                return 2
+            fi
+            _line_out="${_wk}=\"${_wv}\""
+            ;;
+        backend)
+            case "$_wv" in
+                auto|root|shizuku|direct) : ;;
+                *)
+                    echo "ERR|PRIVILEGE_BACKEND expects auto|root|shizuku|direct" >&2
+                    return 2
+                    ;;
+            esac
+            _line_out="${_wk}=\"${_wv}\""
+            ;;
+        str)
+            _line_out="${_wk}=\"${_wv}\""
+            ;;
+    esac
+
+    ensure_parent_dir "$PF_CONF"
+    [ -f "$PF_CONF" ] || : > "$PF_CONF"
+    _tmp="${PF_CONF}.tmp.$$"
+    _found=0
+    : > "$_tmp"
+    while IFS= read -r _raw || [ -n "$_raw" ]; do
+        _clean=$(printf '%s' "$_raw" | tr -d '\r')
+        case "$_clean" in
+            "${_wk}="*)
+                printf '%s\n' "$_line_out" >> "$_tmp"
+                _found=1
+                ;;
+            *)
+                printf '%s\n' "$_clean" >> "$_tmp"
+                ;;
+        esac
+    done < "$PF_CONF"
+    if [ "$_found" = "0" ]; then
+        printf '%s\n' "$_line_out" >> "$_tmp"
+    fi
+    mv -f "$_tmp" "$PF_CONF"
+    _assign_kv "conf" "$_wk" "$_wv"
+    log_msg "INFO" "config updated: $_line_out"
+    return 0
+}
+
+cmd_config_menu() {
+    _grp="${1:-root}"
+    case "$_grp" in
+        ''|root)
+            printf '%s\n' "[总开关] Global & Mode,[省电/暂停应用] Battery Saver,[应用豁免] Exemptions,[Wi-Fi] Wi-Fi,[蓝牙] Bluetooth,[移动数据] Mobile Data,[定位] Location,[NFC] NFC,[相机与麦克风] Camera & Mic,[飞行模式] Airplane Mode,[Tasker运行项] Root & LockDelay"
+            ;;
+        *Global*)
+            printf '%s\n' \
+                "ENABLED: $(_onoff "$ENABLED") 全局总开关,ACTION_MODE: [$ACTION_MODE] 原生优先或Shell,PRIVILEGE_BACKEND: [$PRIVILEGE_BACKEND] 特权后端,RESTORE_ONLY_IF_BY_APP: $(_onoff "$RESTORE_ONLY_IF_BY_APP") 仅恢复本工具改动项,KEEP_OFF_WHILE_LOCKED: $(_onoff "$KEEP_OFF_WHILE_LOCKED") 锁屏保持关闭,MAX_REBLOCKS_PER_LOCK: [$MAX_REBLOCKS_PER_LOCK] 单次锁屏重关上限,LOCK_DELAY: [${LOCK_DELAY}s] 锁屏延迟,UNLOCK_DELAY: [${UNLOCK_DELAY}s] 解锁延迟,DEBUG_LOG: $(_onoff "$DEBUG_LOG") 调试日志,MAX_LOG_LINES: [$MAX_LOG_LINES] 日志最大行数,<< 返回上级"
+            ;;
+        *"Battery Saver"*)
+            printf '%s\n' \
+                "BATTERY_SAVER_ENABLE_ON_LOCK: $(_onoff "$BATTERY_SAVER_ENABLE_ON_LOCK") 锁屏开省电/暂停应用,BATTERY_SAVER_DISABLE_ON_UNLOCK: $(_onoff "$BATTERY_SAVER_DISABLE_ON_UNLOCK") 解锁关省电,BATTERY_SAVER_ONLY_IF_BY_APP: $(_onoff "$BATTERY_SAVER_ONLY_IF_BY_APP") 仅关闭本工具开启的省电,BATTERY_SAVER_PAUSE_ALL_APPS: $(_onoff "$BATTERY_SAVER_PAUSE_ALL_APPS") 省电时暂停全部非白名单应用,BATTERY_SAVER_EXEMPT_APPS: $(_csv_preview "$BATTERY_SAVER_EXEMPT_APPS") 运行时跳过省电的应用,<< 返回上级"
+            ;;
+        *Exemptions*)
+            printf '%s\n' \
+                "EXEMPT_APPS: $(_csv_preview "$EXEMPT_APPS") 前台跳过全部锁屏动作,BATTERY_SAVER_EXEMPT_APPS: $(_csv_preview "$BATTERY_SAVER_EXEMPT_APPS") 运行时跳过省电的应用,WIFI_EXEMPT_SSIDS: $(_csv_preview "$WIFI_EXEMPT_SSIDS") 豁免的Wi-Fi名称,<< 返回上级"
+            ;;
+        *Wi-Fi*)
+            printf '%s\n' \
+                "WIFI_DISABLE_ON_LOCK: $(_onoff "$WIFI_DISABLE_ON_LOCK") 锁屏关闭,WIFI_ENABLE_ON_UNLOCK: $(_onoff "$WIFI_ENABLE_ON_UNLOCK") 解锁开启,WIFI_ONLY_IF_UNUSED: $(_onoff "$WIFI_ONLY_IF_UNUSED") 仅未连接时关闭,WIFI_ONLY_IF_NOT_ENABLED: $(_onoff "$WIFI_ONLY_IF_NOT_ENABLED") 仅未开启时恢复,WIFI_EXEMPT_SSIDS: $(_csv_preview "$WIFI_EXEMPT_SSIDS") 豁免的Wi-Fi名称,<< 返回上级"
+            ;;
+        *Bluetooth*)
+            printf '%s\n' \
+                "BT_DISABLE_ON_LOCK: $(_onoff "$BT_DISABLE_ON_LOCK") 锁屏关闭,BT_ENABLE_ON_UNLOCK: $(_onoff "$BT_ENABLE_ON_UNLOCK") 解锁开启,BT_ONLY_IF_UNUSED: $(_onoff "$BT_ONLY_IF_UNUSED") 仅未连接时关闭,BT_ONLY_IF_NOT_ENABLED: $(_onoff "$BT_ONLY_IF_NOT_ENABLED") 仅未开启时恢复,<< 返回上级"
+            ;;
+        *"Mobile Data"*)
+            printf '%s\n' \
+                "DATA_DISABLE_ON_LOCK: $(_onoff "$DATA_DISABLE_ON_LOCK") 锁屏关闭,DATA_ENABLE_ON_UNLOCK: $(_onoff "$DATA_ENABLE_ON_UNLOCK") 解锁开启,DATA_ONLY_IF_UNUSED: $(_onoff "$DATA_ONLY_IF_UNUSED") 仅无媒体播放时关闭,DATA_ONLY_IF_NOT_ENABLED: $(_onoff "$DATA_ONLY_IF_NOT_ENABLED") 仅未开启时恢复,<< 返回上级"
+            ;;
+        *Location*)
+            printf '%s\n' \
+                "LOCATION_DISABLE_ON_LOCK: $(_onoff "$LOCATION_DISABLE_ON_LOCK") 锁屏关闭,LOCATION_ENABLE_ON_UNLOCK: $(_onoff "$LOCATION_ENABLE_ON_UNLOCK") 解锁开启,LOCATION_ONLY_IF_UNUSED: $(_onoff "$LOCATION_ONLY_IF_UNUSED") 仅未使用时关闭,LOCATION_ONLY_IF_NOT_ENABLED: $(_onoff "$LOCATION_ONLY_IF_NOT_ENABLED") 仅未开启时恢复,<< 返回上级"
+            ;;
+        *NFC*)
+            printf '%s\n' \
+                "NFC_DISABLE_ON_LOCK: $(_onoff "$NFC_DISABLE_ON_LOCK") 锁屏关闭,NFC_ENABLE_ON_UNLOCK: $(_onoff "$NFC_ENABLE_ON_UNLOCK") 解锁开启,NFC_AUTO_RETRY: $(_onoff "$NFC_AUTO_RETRY") 关闭后自动重试,NFC_ONLY_IF_NOT_ENABLED: $(_onoff "$NFC_ONLY_IF_NOT_ENABLED") 仅未开启时恢复,<< 返回上级"
+            ;;
+        *Camera*)
+            printf '%s\n' \
+                "CAMERA_DISABLE_ON_LOCK: $(_onoff "$CAMERA_DISABLE_ON_LOCK") 锁屏关闭相机,CAMERA_ENABLE_ON_UNLOCK: $(_onoff "$CAMERA_ENABLE_ON_UNLOCK") 解锁开启相机,CAMERA_ONLY_IF_NOT_ENABLED: $(_onoff "$CAMERA_ONLY_IF_NOT_ENABLED") 仅未开启时恢复相机,MIC_DISABLE_ON_LOCK: $(_onoff "$MIC_DISABLE_ON_LOCK") 锁屏关闭麦克风,MIC_ENABLE_ON_UNLOCK: $(_onoff "$MIC_ENABLE_ON_UNLOCK") 解锁开启麦克风,MIC_ONLY_IF_UNUSED: $(_onoff "$MIC_ONLY_IF_UNUSED") 仅无录音通话时关麦,MIC_ONLY_IF_NOT_ENABLED: $(_onoff "$MIC_ONLY_IF_NOT_ENABLED") 仅未开启时恢复麦克风,<< 返回上级"
+            ;;
+        *Airplane*)
+            printf '%s\n' \
+                "AIRPLANE_ENABLE_ON_LOCK: $(_onoff "$AIRPLANE_ENABLE_ON_LOCK") 锁屏开启飞行模式,AIRPLANE_DISABLE_ON_UNLOCK: $(_onoff "$AIRPLANE_DISABLE_ON_UNLOCK") 解锁关闭飞行模式,AIRPLANE_ONLY_IF_BY_APP: $(_onoff "$AIRPLANE_ONLY_IF_BY_APP") 仅关闭本工具开启项,<< 返回上级"
+            ;;
+        *)
+            echo "ERR|unknown menu group: $_grp" >&2
+            return 2
+            ;;
+    esac
+}
+
+cmd_config_action() {
+    _ak="${1:-}"
+    _at=$(_conf_key_type "$_ak")
+    _cur=$(_get_conf_val "$_ak")
+    case "$_at" in
+        invalid)
+            echo "ERR|invalid key: $_ak" >&2
+            return 2
+            ;;
+        bool)
+            if [ "$_cur" = "1" ]; then _new="0"; else _new="1"; fi
+            _write_conf_kv "$_ak" "$_new" || return $?
+            echo "TOGGLED|${_ak}=${_new}"
+            ;;
+        action_mode)
+            if [ "$_cur" = "native" ]; then _new="shell"; else _new="native"; fi
+            _write_conf_kv "$_ak" "$_new" || return $?
+            echo "TOGGLED|ACTION_MODE=${_new}"
+            ;;
+        backend)
+            case "$_cur" in
+                auto) _new="root" ;;
+                root) _new="shizuku" ;;
+                shizuku) _new="direct" ;;
+                *) _new="auto" ;;
+            esac
+            _write_conf_kv "$_ak" "$_new" || return $?
+            echo "TOGGLED|PRIVILEGE_BACKEND=${_new}"
+            ;;
+        int|str)
+            echo "PROMPT|${_cur}"
+            ;;
+    esac
+}
+
+cmd_config_set() {
+    _sk="${1:-}"
+    [ $# -gt 0 ] && shift
+    _sv="${1:-}"
+    _write_conf_kv "$_sk" "$_sv" || return $?
+    echo "SAVED|${_sk}=$(_sanitize_conf_val "$_sv")"
+}
+
 # ---------- Main ----------
 init_cache_dir || true
 load_config
@@ -2494,6 +2763,13 @@ load_state
 
 _cmd="${1:-status}"
 [ $# -gt 0 ] && shift
+
+case "$_cmd" in
+    config-menu) cmd_config_menu "${1:-root}"; exit $? ;;
+    config-action) cmd_config_action "${1:-}"; exit $? ;;
+    config-set) cmd_config_set "${1:-}" "${2:-}"; exit $? ;;
+esac
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --gen)
@@ -2528,7 +2804,7 @@ case "$_cmd" in
     doctor) cmd_doctor ;;
     check-privilege) cmd_check_privilege ;;
     *)
-        echo "Usage: $0 {lock-sensors|lock|plan-lock|commit-lock|unlock|plan-unlock|commit-unlock|reblock|plan-reblock|commit-reblock|toggle|tile-state|status|doctor|check-privilege} [--gen <N>] [--locked]" >&2
+        echo "Usage: $0 {lock-sensors|lock|plan-lock|commit-lock|unlock|plan-unlock|commit-unlock|reblock|plan-reblock|commit-reblock|toggle|tile-state|status|doctor|check-privilege|config-menu|config-action|config-set} [--gen <N>] [--locked]" >&2
         exit 2
         ;;
 esac
