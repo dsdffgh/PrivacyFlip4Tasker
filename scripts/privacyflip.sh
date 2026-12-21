@@ -479,8 +479,31 @@ is_superseded() {
 # Invalidate cached dumpsys for a service after mutating it
 invalidate_cache() {
     [ -z "$_CACHE_DIR" ] && return 0
-    _safe=$(echo "$1" | tr '.' '_')
+    _safe=$(echo "$1" | tr '. ' '__')
     rm -f "$_CACHE_DIR/${_safe}.txt" 2>/dev/null || true
+}
+
+# verify_state <getter_cmd> <expected_state> [attempts] [delay_sec] [cache_svc]
+verify_state() {
+    _getter="$1"
+    _expected="$2"
+    _attempts="${3:-3}"
+    _delay="${4:-0.3}"
+    _cache_svc="${5:-}"
+    _i=1
+    while [ "$_i" -le "$_attempts" ]; do
+        [ -n "$_cache_svc" ] && invalidate_cache "$_cache_svc"
+        # shellcheck disable=SC2086
+        _cur=$($_getter)
+        if [ "$_cur" = "$_expected" ]; then
+            return 0
+        fi
+        if [ "$_i" -lt "$_attempts" ]; then
+            "$PF_SLEEP_CMD" "$_delay" 2>/dev/null || sleep 1
+        fi
+        _i=$((_i + 1))
+    done
+    return 1
 }
 
 # ---------- Status readers (stdout: enabled | disabled | unknown) ----------
@@ -685,10 +708,10 @@ is_hotspot_active() {
 }
 
 get_wifi_ssid() {
-    if [ -n "$PF_ENV_WIFI_SSID" ]; then
-        echo "$PF_ENV_WIFI_SSID"
-        return 0
-    fi
+    case "$PF_ENV_WIFI_SSID" in
+        ''|'%'*|'<unknown ssid>') : ;;
+        *) echo "$PF_ENV_WIFI_SSID"; return 0 ;;
+    esac
     _f=$(cached_dumpsys wifi)
     _line=$(grep -m1 'mWifiInfo SSID:' "$_f" 2>/dev/null | tr -d '\r')
     _ssid=$(echo "$_line" | sed -nE 's/.*SSID: "([^"]*)".*/\1/p')
@@ -825,30 +848,36 @@ is_charging() {
 
 # ---------- Toggle executors ----------
 set_wifi() {
-    invalidate_cache wifi
     if [ "$1" = "enable" ]; then
         run_priv svc wifi enable >/dev/null 2>&1
     else
         run_priv svc wifi disable >/dev/null 2>&1
     fi
+    _rc=$?
+    invalidate_cache wifi
+    return $_rc
 }
 
 set_bt() {
-    invalidate_cache bluetooth_manager
     if [ "$1" = "enable" ]; then
         run_priv svc bluetooth enable >/dev/null 2>&1
     else
         run_priv svc bluetooth disable >/dev/null 2>&1
     fi
+    _rc=$?
+    invalidate_cache bluetooth_manager
+    return $_rc
 }
 
 set_data() {
-    invalidate_cache telephony.registry
     if [ "$1" = "enable" ]; then
         run_priv svc data enable >/dev/null 2>&1
     else
         run_priv svc data disable >/dev/null 2>&1
     fi
+    _rc=$?
+    invalidate_cache telephony.registry
+    return $_rc
 }
 
 set_location() {
@@ -911,12 +940,14 @@ set_nfc() {
 set_sensor() {
     _name="$1"
     _action="$2"
-    invalidate_cache sensor_privacy
     if [ "$_action" = "enable" ]; then
         run_priv cmd sensor_privacy disable 0 "$_name" >/dev/null 2>&1
     else
         run_priv cmd sensor_privacy enable 0 "$_name" >/dev/null 2>&1
     fi
+    _rc=$?
+    invalidate_cache sensor_privacy
+    return $_rc
 }
 
 set_airplane() {
@@ -957,11 +988,12 @@ cmd_lock_sensors() {
     if [ "$CAMERA_DISABLE_ON_LOCK" = "1" ]; then
         _cam=$(get_sensor_state 2)
         if [ "$_cam" = "enabled" ]; then
-            if set_sensor camera disable; then
+            set_sensor camera disable
+            if verify_state "get_sensor_state 2" "disabled" 2 0.2 "sensor_privacy"; then
                 BY_APP_CAMERA=1
                 log_msg "INFO" "Camera disabled on lock"
             else
-                log_msg "WARN" "Camera disable failed"
+                log_msg "WARN" "Camera did not read back as disabled; ownership not claimed"
             fi
         else
             log_msg "INFO" "Camera skipped (state=$_cam)"
@@ -979,11 +1011,12 @@ cmd_lock_sensors() {
         else
             _mic=$(get_sensor_state 1)
             if [ "$_mic" = "enabled" ]; then
-                if set_sensor microphone disable; then
+                set_sensor microphone disable
+                if verify_state "get_sensor_state 1" "disabled" 2 0.2 "sensor_privacy"; then
                     BY_APP_MIC=1
                     log_msg "INFO" "Microphone disabled on lock"
                 else
-                    log_msg "WARN" "Microphone disable failed"
+                    log_msg "WARN" "Microphone did not read back as disabled; ownership not claimed"
                 fi
             else
                 log_msg "INFO" "Microphone skipped (state=$_mic)"
@@ -1047,9 +1080,12 @@ cmd_lock() {
         else
             _ws=$(get_wifi_state)
             if [ "$_ws" = "enabled" ]; then
-                if set_wifi disable; then
+                set_wifi disable
+                if verify_state "get_wifi_state" "disabled" 3 0.3 "wifi"; then
                     BY_APP_WIFI=1
                     log_msg "INFO" "Wi-Fi disabled on lock"
+                else
+                    log_msg "WARN" "Wi-Fi did not read back as disabled; ownership not claimed"
                 fi
             else
                 log_msg "INFO" "Wi-Fi skipped (state=$_ws)"
@@ -1066,9 +1102,12 @@ cmd_lock() {
         else
             _bs=$(get_bt_state)
             if [ "$_bs" = "enabled" ]; then
-                if set_bt disable; then
+                set_bt disable
+                if verify_state "get_bt_state" "disabled" 3 0.3 "bluetooth_manager"; then
                     BY_APP_BT=1
                     log_msg "INFO" "Bluetooth disabled on lock"
+                else
+                    log_msg "WARN" "Bluetooth did not read back as disabled; ownership not claimed"
                 fi
             else
                 log_msg "INFO" "Bluetooth skipped (state=$_bs)"
@@ -1087,9 +1126,12 @@ cmd_lock() {
         else
             _ds=$(get_data_state)
             if [ "$_ds" = "enabled" ]; then
-                if set_data disable; then
+                set_data disable
+                if verify_state "get_data_state" "disabled" 3 0.3 "telephony.registry"; then
                     BY_APP_DATA=1
                     log_msg "INFO" "Mobile Data disabled on lock"
+                else
+                    log_msg "WARN" "Mobile Data did not read back as disabled; ownership not claimed"
                 fi
             else
                 log_msg "INFO" "Mobile Data skipped (state=$_ds)"
@@ -1106,9 +1148,12 @@ cmd_lock() {
         else
             _ls=$(get_location_state)
             if [ "$_ls" = "enabled" ]; then
-                if set_location disable; then
+                set_location disable
+                if verify_state "get_location_state" "disabled" 2 0.2 ""; then
                     BY_APP_LOCATION=1
                     log_msg "INFO" "Location disabled on lock"
+                else
+                    log_msg "WARN" "Location did not read back as disabled; ownership not claimed"
                 fi
             else
                 log_msg "INFO" "Location skipped (state=$_ls)"
@@ -1122,9 +1167,12 @@ cmd_lock() {
     if [ "$NFC_DISABLE_ON_LOCK" = "1" ]; then
         _ns=$(get_nfc_state)
         if [ "$_ns" = "enabled" ]; then
-            if set_nfc disable; then
+            set_nfc disable
+            if verify_state "get_nfc_state" "disabled" 4 0.4 "nfc"; then
                 BY_APP_NFC=1
                 log_msg "INFO" "NFC disabled on lock"
+            else
+                log_msg "WARN" "NFC did not read back as disabled; ownership not claimed"
             fi
         else
             log_msg "INFO" "NFC skipped (state=$_ns)"
@@ -1141,12 +1189,11 @@ cmd_lock() {
             _as=$(get_airplane_state)
             if [ "$_as" = "disabled" ]; then
                 set_airplane enable
-                _after=$(get_airplane_state)
-                if [ "$_after" = "enabled" ]; then
+                if verify_state "get_airplane_state" "enabled" 3 0.3 ""; then
                     BY_APP_AIRPLANE=1
                     log_msg "INFO" "Airplane Mode enabled on lock"
                 else
-                    log_msg "WARN" "Airplane Mode did not read back as enabled (state=$_after)"
+                    log_msg "WARN" "Airplane Mode did not read back as enabled; ownership not claimed"
                 fi
             else
                 log_msg "INFO" "Airplane Mode skipped (state=$_as)"
@@ -1164,12 +1211,11 @@ cmd_lock() {
             _bvs=$(get_battery_saver_state)
             if [ "$_bvs" = "disabled" ]; then
                 set_battery_saver enable
-                _after=$(get_battery_saver_state)
-                if [ "$_after" = "enabled" ]; then
+                if verify_state "get_battery_saver_state" "enabled" 3 0.3 "power"; then
                     BY_APP_BATTERY_SAVER=1
                     log_msg "INFO" "Battery Saver enabled on lock"
                 else
-                    log_msg "WARN" "Battery Saver did not read back as enabled (state=$_after)"
+                    log_msg "WARN" "Battery Saver did not read back as enabled; ownership not claimed"
                 fi
             else
                 log_msg "INFO" "Battery Saver skipped (state=$_bvs)"
@@ -1213,13 +1259,13 @@ cmd_unlock() {
             if [ "$CAMERA_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_cam" = "enabled" ]; then
                 BY_APP_CAMERA=0
                 log_msg "INFO" "Camera already enabled on unlock"
-            elif set_sensor camera enable; then
-                _after=$(get_sensor_state 2)
-                if [ "$_after" = "disabled" ]; then
-                    log_msg "WARN" "Camera still disabled after unlock attempt"
-                else
+            else
+                set_sensor camera enable
+                if verify_state "get_sensor_state 2" "enabled" 2 0.2 "sensor_privacy"; then
                     BY_APP_CAMERA=0
                     log_msg "INFO" "Camera enabled on unlock"
+                else
+                    log_msg "WARN" "Camera still not enabled after unlock attempt; keeping ownership"
                 fi
             fi
         else
@@ -1233,13 +1279,13 @@ cmd_unlock() {
             if [ "$MIC_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_mic" = "enabled" ]; then
                 BY_APP_MIC=0
                 log_msg "INFO" "Microphone already enabled on unlock"
-            elif set_sensor microphone enable; then
-                _after=$(get_sensor_state 1)
-                if [ "$_after" = "disabled" ]; then
-                    log_msg "WARN" "Microphone still disabled after unlock attempt"
-                else
+            else
+                set_sensor microphone enable
+                if verify_state "get_sensor_state 1" "enabled" 2 0.2 "sensor_privacy"; then
                     BY_APP_MIC=0
                     log_msg "INFO" "Microphone enabled on unlock"
+                else
+                    log_msg "WARN" "Microphone still not enabled after unlock attempt; keeping ownership"
                 fi
             fi
         else
@@ -1256,12 +1302,11 @@ cmd_unlock() {
                 log_msg "INFO" "Airplane Mode already disabled on unlock"
             else
                 set_airplane disable
-                _after=$(get_airplane_state)
-                if [ "$_after" = "disabled" ]; then
+                if verify_state "get_airplane_state" "disabled" 3 0.3 ""; then
                     BY_APP_AIRPLANE=0
                     log_msg "INFO" "Airplane Mode disabled on unlock"
                 else
-                    log_msg "WARN" "Airplane Mode disable failed on unlock (state=$_after); keeping ownership"
+                    log_msg "WARN" "Airplane Mode disable failed on unlock; keeping ownership"
                 fi
             fi
         else
@@ -1277,12 +1322,11 @@ cmd_unlock() {
                 log_msg "INFO" "Battery Saver already disabled on unlock"
             else
                 set_battery_saver disable
-                _after=$(get_battery_saver_state)
-                if [ "$_after" = "disabled" ]; then
+                if verify_state "get_battery_saver_state" "disabled" 3 0.3 "power"; then
                     BY_APP_BATTERY_SAVER=0
                     log_msg "INFO" "Battery Saver disabled on unlock"
                 else
-                    log_msg "WARN" "Battery Saver disable failed on unlock (state=$_after); keeping ownership"
+                    log_msg "WARN" "Battery Saver disable failed on unlock; keeping ownership"
                 fi
             fi
         else
@@ -1297,9 +1341,14 @@ cmd_unlock() {
             if [ "$WIFI_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ws" = "enabled" ]; then
                 BY_APP_WIFI=0
                 log_msg "INFO" "Wi-Fi already enabled on unlock"
-            elif set_wifi enable; then
-                BY_APP_WIFI=0
-                log_msg "INFO" "Wi-Fi enabled on unlock"
+            else
+                set_wifi enable
+                if verify_state "get_wifi_state" "enabled" 3 0.3 "wifi"; then
+                    BY_APP_WIFI=0
+                    log_msg "INFO" "Wi-Fi enabled on unlock"
+                else
+                    log_msg "WARN" "Wi-Fi enable failed on unlock; keeping ownership"
+                fi
             fi
         else
             log_msg "INFO" "Wi-Fi left as-is on unlock (not disabled by PrivacyFlip)"
@@ -1312,9 +1361,14 @@ cmd_unlock() {
             if [ "$BT_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_bs" = "enabled" ]; then
                 BY_APP_BT=0
                 log_msg "INFO" "Bluetooth already enabled on unlock"
-            elif set_bt enable; then
-                BY_APP_BT=0
-                log_msg "INFO" "Bluetooth enabled on unlock"
+            else
+                set_bt enable
+                if verify_state "get_bt_state" "enabled" 3 0.3 "bluetooth_manager"; then
+                    BY_APP_BT=0
+                    log_msg "INFO" "Bluetooth enabled on unlock"
+                else
+                    log_msg "WARN" "Bluetooth enable failed on unlock; keeping ownership"
+                fi
             fi
         else
             log_msg "INFO" "Bluetooth left as-is on unlock (not disabled by PrivacyFlip)"
@@ -1327,9 +1381,14 @@ cmd_unlock() {
             if [ "$DATA_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ds" = "enabled" ]; then
                 BY_APP_DATA=0
                 log_msg "INFO" "Mobile Data already enabled on unlock"
-            elif set_data enable; then
-                BY_APP_DATA=0
-                log_msg "INFO" "Mobile Data enabled on unlock"
+            else
+                set_data enable
+                if verify_state "get_data_state" "enabled" 3 0.3 "telephony.registry"; then
+                    BY_APP_DATA=0
+                    log_msg "INFO" "Mobile Data enabled on unlock"
+                else
+                    log_msg "WARN" "Mobile Data enable failed on unlock; keeping ownership"
+                fi
             fi
         else
             log_msg "INFO" "Mobile Data left as-is on unlock (not disabled by PrivacyFlip)"
@@ -1342,9 +1401,14 @@ cmd_unlock() {
             if [ "$LOCATION_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ls" = "enabled" ]; then
                 BY_APP_LOCATION=0
                 log_msg "INFO" "Location already enabled on unlock"
-            elif set_location enable; then
-                BY_APP_LOCATION=0
-                log_msg "INFO" "Location enabled on unlock"
+            else
+                set_location enable
+                if verify_state "get_location_state" "enabled" 2 0.2 ""; then
+                    BY_APP_LOCATION=0
+                    log_msg "INFO" "Location enabled on unlock"
+                else
+                    log_msg "WARN" "Location enable failed on unlock; keeping ownership"
+                fi
             fi
         else
             log_msg "INFO" "Location left as-is on unlock (not disabled by PrivacyFlip)"
@@ -1357,9 +1421,14 @@ cmd_unlock() {
             if [ "$NFC_ONLY_IF_NOT_ENABLED" = "1" ] && [ "$_ns" = "enabled" ]; then
                 BY_APP_NFC=0
                 log_msg "INFO" "NFC already enabled on unlock"
-            elif set_nfc enable; then
-                BY_APP_NFC=0
-                log_msg "INFO" "NFC enabled on unlock"
+            else
+                set_nfc enable
+                if verify_state "get_nfc_state" "enabled" 4 0.4 "nfc"; then
+                    BY_APP_NFC=0
+                    log_msg "INFO" "NFC enabled on unlock"
+                else
+                    log_msg "WARN" "NFC enable failed on unlock; keeping ownership"
+                fi
             fi
         else
             log_msg "INFO" "NFC left as-is on unlock (not disabled by PrivacyFlip)"
@@ -1417,7 +1486,11 @@ cmd_reblock() {
             if [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && is_wifi_connected; then
                 log_msg "INFO" "reblock Wi-Fi skipped (connected)"
             elif [ "$(get_wifi_state)" = "enabled" ]; then
-                set_wifi disable && _acted=1 && log_msg "INFO" "reblock: Wi-Fi re-disabled"
+                set_wifi disable
+                if verify_state "get_wifi_state" "disabled" 3 0.3 "wifi"; then
+                    _acted=1
+                    log_msg "INFO" "reblock: Wi-Fi re-disabled"
+                fi
             fi
         fi
     fi
@@ -1428,7 +1501,11 @@ cmd_reblock() {
         if [ "$BT_ONLY_IF_UNUSED" = "1" ] && is_bt_connected; then
             log_msg "INFO" "reblock Bluetooth skipped (connected)"
         elif [ "$(get_bt_state)" = "enabled" ]; then
-            set_bt disable && _acted=1 && log_msg "INFO" "reblock: Bluetooth re-disabled"
+            set_bt disable
+            if verify_state "get_bt_state" "disabled" 3 0.3 "bluetooth_manager"; then
+                _acted=1
+                log_msg "INFO" "reblock: Bluetooth re-disabled"
+            fi
         fi
     fi
 
@@ -1439,7 +1516,11 @@ cmd_reblock() {
             if [ "$DATA_ONLY_IF_UNUSED" = "1" ] && is_media_playing; then
                 log_msg "INFO" "reblock Mobile Data skipped (media playing)"
             elif [ "$(get_data_state)" = "enabled" ]; then
-                set_data disable && _acted=1 && log_msg "INFO" "reblock: Mobile Data re-disabled"
+                set_data disable
+                if verify_state "get_data_state" "disabled" 3 0.3 "telephony.registry"; then
+                    _acted=1
+                    log_msg "INFO" "reblock: Mobile Data re-disabled"
+                fi
             fi
         fi
     fi
@@ -1450,7 +1531,11 @@ cmd_reblock() {
         if [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && is_location_in_use; then
             log_msg "INFO" "reblock Location skipped (in use)"
         elif [ "$(get_location_state)" = "enabled" ]; then
-            set_location disable && _acted=1 && log_msg "INFO" "reblock: Location re-disabled"
+            set_location disable
+            if verify_state "get_location_state" "disabled" 2 0.2 ""; then
+                _acted=1
+                log_msg "INFO" "reblock: Location re-disabled"
+            fi
         fi
     fi
 
@@ -1458,7 +1543,11 @@ cmd_reblock() {
 
     if [ "$NFC_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_NFC" = "1" ]; then
         if [ "$(get_nfc_state)" = "enabled" ]; then
-            set_nfc disable && _acted=1 && log_msg "INFO" "reblock: NFC re-disabled"
+            set_nfc disable
+            if verify_state "get_nfc_state" "disabled" 4 0.4 "nfc"; then
+                _acted=1
+                log_msg "INFO" "reblock: NFC re-disabled"
+            fi
         fi
     fi
 
@@ -1467,7 +1556,7 @@ cmd_reblock() {
     if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_AIRPLANE" = "1" ]; then
         if [ "$_hotspot" != "1" ] && [ "$(get_airplane_state)" = "disabled" ]; then
             set_airplane enable
-            if [ "$(get_airplane_state)" = "enabled" ]; then
+            if verify_state "get_airplane_state" "enabled" 3 0.3 ""; then
                 _acted=1
                 log_msg "INFO" "reblock: Airplane Mode re-enabled"
             fi
@@ -1479,7 +1568,7 @@ cmd_reblock() {
     if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BATTERY_SAVER" = "1" ]; then
         if ! is_charging && [ "$(get_battery_saver_state)" = "disabled" ]; then
             set_battery_saver enable
-            if [ "$(get_battery_saver_state)" = "enabled" ]; then
+            if verify_state "get_battery_saver_state" "enabled" 3 0.3 "power"; then
                 _acted=1
                 log_msg "INFO" "reblock: Battery Saver re-enabled"
             fi
