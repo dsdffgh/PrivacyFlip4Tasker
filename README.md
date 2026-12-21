@@ -20,9 +20,9 @@
 | 飞行模式 / 省电模式 | 已实现 | 充电时跳过省电模式；仅恢复本脚本开启的项 |
 | 严格 `BY_APP_*` 所有权 | 已实现 | 默认 `RESTORE_ONLY_IF_BY_APP=1`，解锁时不误开手动关闭的项；恢复失败保留标记 |
 | 并发锁 / 世代号防乱序 / 原子状态写 | 已实现 | `mkdir` 互斥锁（60s stale 回收）+ `PF_ENV_GEN` supersede 检查 + `mv -f` |
-| `Keep Off While Locked`（`ReblockWatcher`） | **未迁移** | 锁屏期间被第三方/快捷设置手动重开后自动再关 |
-| Dhizuku / Sui / Root 多后端抽象 | **未迁移** | 仅面向 Tasker + Shizuku |
-| 原生快捷设置磁贴 / 桌面小部件 | **未迁移** | 可直接将 `PF_ToggleEnabled` 绑定到 Tasker 快捷磁贴 |
+| `Keep Off While Locked`（`ReblockWatcher`） | 已实现 | 默认关闭（`KEEP_OFF_WHILE_LOCKED=0`）；开启后通过 6 个系统广播监听并在 2 秒去抖后仅重关 `BY_APP_*=1` 项，每次锁屏上限 `MAX_REBLOCKS_PER_LOCK=5` |
+| 多后端特权检测（Root / `su` / Shizuku / Direct） | 已实现 | `PRIVILEGE_BACKEND` 支持 `auto`（`root` > `root-su` > `shizuku`）/ `root` / `shizuku` / `direct`，可通过 `check-privilege` 探测。Dhizuku 依赖 Java Device Owner Binder，纯 Shell 不可用 |
+| 快捷设置磁贴与锁屏防误关保护 | 已实现 | 内置 `PF_SetupTile` / `PF_SyncTile` 绑定 Tasker 磁贴 #2（`active` / `inactive` / `unavailable`），锁屏时拒绝关闭保护（`--locked`） |
 
 ## 与上一版相比的工程修正
 
@@ -50,7 +50,8 @@
    ```
 
 2. 在 Tasker 中长按底部任意项目标签 → **导入项目** → 选择 `Tasker/projects/PrivacyFlip4Tasker.prj.xml` → 点击右上角 **保存并应用**。
-3. 在手机上编辑 `/sdcard/Tasker/configs/privacyflip.conf` 自定义策略（如 `WIFI_EXEMPT_SSIDS`、`EXEMPT_APPS`、`MIC_DISABLE_ON_LOCK`）。锁屏延迟时间由 Tasker 变量 `%PF_LOCK_DELAY`（秒，默认 `10`）控制。
+3. 在手机上编辑 `/sdcard/Tasker/configs/privacyflip.conf` 自定义策略（如 `WIFI_EXEMPT_SSIDS`、`EXEMPT_APPS`、`MIC_DISABLE_ON_LOCK`、`KEEP_OFF_WHILE_LOCKED`、`MAX_REBLOCKS_PER_LOCK`、`PRIVILEGE_BACKEND`）。锁屏延迟时间由 Tasker 变量 `%PF_LOCK_DELAY`（秒，默认 `10`）控制。
+4. 如需使用快捷设置磁贴，在 Tasker 中运行一次 `PF_SetupTile`，然后下拉通知栏编辑并添加 **Tasker 磁贴 #2**。点击可切换全局开关（锁屏状态下只允许开启、不允许关闭，防止他人误操作）。
 
 ## 离线测试
 
