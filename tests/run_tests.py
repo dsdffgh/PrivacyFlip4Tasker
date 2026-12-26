@@ -1257,6 +1257,45 @@ fi
         self.assertIn("STATE_BOOT_ID=boot-uuid-2", st2)
         self.assertIn("boot_id changed", self.pf_log_path.read_text(encoding="utf-8"))
 
+    def test_28_immediate_screen_lock_compat(self):
+        self.write_conf(
+            "ACTION_MODE=shell\n"
+            "SCREEN_LOCK_IMMEDIATE_COMPAT=1\n"
+            "LOCK_TRIGGER_MODE=auto\n"
+            "WIFI_DISABLE_ON_LOCK=1\nWIFI_ONLY_IF_UNUSED=0\n"
+            "CAMERA_DISABLE_ON_LOCK=1\n"
+        )
+        # Screen is OFF but keyguard is OFF (Screen Lock = None/Swipe) and dumpsys shows awake/no keyguard
+        (self.state_dir / "dumpsys_power").write_text("mWakefulness=Awake\nmIsPowered=false\n", encoding="utf-8")
+        (self.state_dir / "dumpsys_window").write_text("mDreamingLockscreen=false\n", encoding="utf-8")
+        rl = self.run_script("lock", extra_env={"PF_ENV_SCREEN": "off", "PF_ENV_KEYG": "off"})
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        self.assertIn("cmd wifi set-wifi-enabled disabled", self.read_calls())
+
+        # Empty power & window dumpsys fail-closed (treated as locked)
+        (self.state_dir / "dumpsys_power").write_text("", encoding="utf-8")
+        (self.state_dir / "dumpsys_window").write_text("", encoding="utf-8")
+        (self.state_dir / "dumpsys_wifi").write_text("Wi-Fi is enabled\n", encoding="utf-8")
+        self.calls_log.unlink(missing_ok=True)
+        rl2 = self.run_script("lock")
+        self.assertEqual(rl2.returncode, 0, rl2.stderr)
+        self.assertIn("cmd wifi set-wifi-enabled disabled", self.read_calls())
+
+        # LOCK_TRIGGER_MODE=screen_off treats PF_ENV_SCREEN=on as unlocked even if keyguard=on
+        self.write_conf("ACTION_MODE=shell\nLOCK_TRIGGER_MODE=screen_off\nWIFI_DISABLE_ON_LOCK=1\nWIFI_ONLY_IF_UNUSED=0\n")
+        (self.state_dir / "dumpsys_wifi").write_text("Wi-Fi is enabled\n", encoding="utf-8")
+        self.calls_log.unlink(missing_ok=True)
+        rl3 = self.run_script("lock", extra_env={"PF_ENV_SCREEN": "on", "PF_ENV_KEYG": "on"})
+        self.assertEqual(rl3.returncode, 0, rl3.stderr)
+        self.assertEqual(self.read_calls().strip(), "")
+
+        # sensor_privacy refusal under immediate lock logs WARN and returns 0
+        self.write_conf("SCREEN_LOCK_IMMEDIATE_COMPAT=1\nCAMERA_DISABLE_ON_LOCK=1\n")
+        (self.state_dir / "sensor_noop").write_text("1\n", encoding="utf-8")
+        rs = self.run_script("lock-sensors", extra_env={"PF_ENV_SCREEN": "off", "PF_ENV_KEYG": "on"})
+        self.assertEqual(rs.returncode, 0, rs.stderr)
+        self.assertIn("immediate keyguard lock", self.pf_log_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -22,6 +22,13 @@ MAX_REBLOCKS_PER_LOCK=5
 LOCK_DELAY=10
 UNLOCK_DELAY=0
 
+# Screen lock trigger compatibility (for immediate lock / Screen Lock = None/Swipe)
+# auto: treat screen-off OR keyguard-on as locked (fail-closed if both dumpsys are empty)
+# screen_off: only treat screen-off as locked
+# keyguard: only treat keyguard-on as locked
+LOCK_TRIGGER_MODE="auto"
+SCREEN_LOCK_IMMEDIATE_COMPAT=1
+
 # Debug logging to /sdcard/Tasker/log/privacyflip.log (1 = enabled, 0 = disabled)
 DEBUG_LOG=1
 # Auto-truncate log to last 200 lines when exceeding this threshold

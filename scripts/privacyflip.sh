@@ -20,6 +20,9 @@ PF_ENV_WIFI_CONN="${PF_ENV_WIFI_CONN:-}"
 PF_ENV_GEN="${PF_ENV_GEN:-}"
 PF_ENV_LOCKED="${PF_ENV_LOCKED:-}"
 PF_ENV_ACTION_MODE="${PF_ENV_ACTION_MODE:-}"
+PF_ENV_PENDING_ID="${PF_ENV_PENDING_ID:-}"
+PF_ENV_SCREEN="${PF_ENV_SCREEN:-}"
+PF_ENV_KEYG="${PF_ENV_KEYG:-}"
 
 # ---------- Defaults (match config/privacyflip.conf.example) ----------
 ENABLED=1
@@ -32,6 +35,8 @@ UNLOCK_DELAY=0
 DEBUG_LOG=1
 MAX_LOG_LINES=300
 RESTORE_ONLY_IF_BY_APP=1
+SCREEN_LOCK_IMMEDIATE_COMPAT=1
+LOCK_TRIGGER_MODE="auto"
 EXEMPT_APPS=""
 WIFI_EXEMPT_SSIDS=""
 
@@ -281,6 +286,8 @@ _assign_kv() {
             DEBUG_LOG) DEBUG_LOG="$_v" ;;
             MAX_LOG_LINES) MAX_LOG_LINES="$_v" ;;
             RESTORE_ONLY_IF_BY_APP) RESTORE_ONLY_IF_BY_APP="$_v" ;;
+            SCREEN_LOCK_IMMEDIATE_COMPAT) SCREEN_LOCK_IMMEDIATE_COMPAT="$_v" ;;
+            LOCK_TRIGGER_MODE) LOCK_TRIGGER_MODE="$_v" ;;
             EXEMPT_APPS) EXEMPT_APPS="$_v" ;;
             WIFI_EXEMPT_SSIDS) WIFI_EXEMPT_SSIDS="$_v" ;;
             WIFI_DISABLE_ON_LOCK) WIFI_DISABLE_ON_LOCK="$_v" ;;
@@ -376,6 +383,114 @@ _load_kv_file() {
 
 load_config() {
     _load_kv_file "$PF_CONF" "conf"
+}
+
+_validate_bool() {
+    _vk="$1"
+    _vv="$2"
+    _vd="$3"
+    if [ "$_vv" != "0" ] && [ "$_vv" != "1" ]; then
+        log_msg "WARN" "Invalid bool $_vk=$_vv; defaulting to $_vd"
+        _assign_kv "conf" "$_vk" "$_vd"
+    fi
+}
+
+_validate_int_range() {
+    _vk="$1"
+    _vv="$2"
+    _vmin="$3"
+    _vmax="$4"
+    _vd="$5"
+    case "$_vv" in
+        ''|*[!0-9]*)
+            log_msg "WARN" "Invalid int $_vk=$_vv; defaulting to $_vd"
+            _assign_kv "conf" "$_vk" "$_vd"
+            return 0
+            ;;
+    esac
+    if [ "$_vv" -lt "$_vmin" ] 2>/dev/null || [ "$_vv" -gt "$_vmax" ] 2>/dev/null; then
+        log_msg "WARN" "Out-of-range $_vk=$_vv (expected $_vmin..$_vmax); defaulting to $_vd"
+        _assign_kv "conf" "$_vk" "$_vd"
+    fi
+}
+
+validate_config() {
+    _validate_bool ENABLED "$ENABLED" 1
+    _validate_bool KEEP_OFF_WHILE_LOCKED "$KEEP_OFF_WHILE_LOCKED" 0
+    _validate_bool DEBUG_LOG "$DEBUG_LOG" 1
+    _validate_bool RESTORE_ONLY_IF_BY_APP "$RESTORE_ONLY_IF_BY_APP" 1
+    _validate_bool SCREEN_LOCK_IMMEDIATE_COMPAT "$SCREEN_LOCK_IMMEDIATE_COMPAT" 1
+    _validate_bool APP_FEATURE_EXEMPT_INCLUDE_FGS "$APP_FEATURE_EXEMPT_INCLUDE_FGS" 1
+    _validate_bool WIFI_DISABLE_ON_LOCK "$WIFI_DISABLE_ON_LOCK" 1
+    _validate_bool WIFI_ENABLE_ON_UNLOCK "$WIFI_ENABLE_ON_UNLOCK" 1
+    _validate_bool WIFI_ONLY_IF_UNUSED "$WIFI_ONLY_IF_UNUSED" 1
+    _validate_bool WIFI_ONLY_IF_NOT_ENABLED "$WIFI_ONLY_IF_NOT_ENABLED" 1
+    _validate_bool BT_DISABLE_ON_LOCK "$BT_DISABLE_ON_LOCK" 1
+    _validate_bool BT_ENABLE_ON_UNLOCK "$BT_ENABLE_ON_UNLOCK" 1
+    _validate_bool BT_ONLY_IF_UNUSED "$BT_ONLY_IF_UNUSED" 1
+    _validate_bool BT_ONLY_IF_NOT_ENABLED "$BT_ONLY_IF_NOT_ENABLED" 1
+    _validate_bool DATA_DISABLE_ON_LOCK "$DATA_DISABLE_ON_LOCK" 0
+    _validate_bool DATA_ENABLE_ON_UNLOCK "$DATA_ENABLE_ON_UNLOCK" 0
+    _validate_bool DATA_ONLY_IF_UNUSED "$DATA_ONLY_IF_UNUSED" 1
+    _validate_bool DATA_ONLY_IF_NOT_ENABLED "$DATA_ONLY_IF_NOT_ENABLED" 1
+    _validate_bool LOCATION_DISABLE_ON_LOCK "$LOCATION_DISABLE_ON_LOCK" 1
+    _validate_bool LOCATION_ENABLE_ON_UNLOCK "$LOCATION_ENABLE_ON_UNLOCK" 1
+    _validate_bool LOCATION_ONLY_IF_UNUSED "$LOCATION_ONLY_IF_UNUSED" 1
+    _validate_bool LOCATION_ONLY_IF_NOT_ENABLED "$LOCATION_ONLY_IF_NOT_ENABLED" 1
+    _validate_bool NFC_DISABLE_ON_LOCK "$NFC_DISABLE_ON_LOCK" 1
+    _validate_bool NFC_ENABLE_ON_UNLOCK "$NFC_ENABLE_ON_UNLOCK" 1
+    _validate_bool NFC_AUTO_RETRY "$NFC_AUTO_RETRY" 1
+    _validate_bool NFC_ONLY_IF_NOT_ENABLED "$NFC_ONLY_IF_NOT_ENABLED" 1
+    _validate_bool CAMERA_DISABLE_ON_LOCK "$CAMERA_DISABLE_ON_LOCK" 1
+    _validate_bool CAMERA_ENABLE_ON_UNLOCK "$CAMERA_ENABLE_ON_UNLOCK" 1
+    _validate_bool CAMERA_ONLY_IF_NOT_ENABLED "$CAMERA_ONLY_IF_NOT_ENABLED" 1
+    _validate_bool MIC_DISABLE_ON_LOCK "$MIC_DISABLE_ON_LOCK" 0
+    _validate_bool MIC_ENABLE_ON_UNLOCK "$MIC_ENABLE_ON_UNLOCK" 0
+    _validate_bool MIC_ONLY_IF_UNUSED "$MIC_ONLY_IF_UNUSED" 1
+    _validate_bool MIC_ONLY_IF_NOT_ENABLED "$MIC_ONLY_IF_NOT_ENABLED" 1
+    _validate_bool AIRPLANE_ENABLE_ON_LOCK "$AIRPLANE_ENABLE_ON_LOCK" 0
+    _validate_bool AIRPLANE_DISABLE_ON_UNLOCK "$AIRPLANE_DISABLE_ON_UNLOCK" 0
+    _validate_bool AIRPLANE_ONLY_IF_BY_APP "$AIRPLANE_ONLY_IF_BY_APP" 1
+    _validate_bool BATTERY_SAVER_ENABLE_ON_LOCK "$BATTERY_SAVER_ENABLE_ON_LOCK" 1
+    _validate_bool BATTERY_SAVER_DISABLE_ON_UNLOCK "$BATTERY_SAVER_DISABLE_ON_UNLOCK" 1
+    _validate_bool BATTERY_SAVER_ONLY_IF_BY_APP "$BATTERY_SAVER_ONLY_IF_BY_APP" 1
+    _validate_bool BATTERY_SAVER_PAUSE_ALL_APPS "$BATTERY_SAVER_PAUSE_ALL_APPS" 1
+    _validate_bool BATTERY_SAVER_SKIP_WHEN_CHARGING "$BATTERY_SAVER_SKIP_WHEN_CHARGING" 1
+
+    _validate_int_range "LOCK_DELAY" "$LOCK_DELAY" 0 3600 10
+    _validate_int_range "UNLOCK_DELAY" "$UNLOCK_DELAY" 0 3600 0
+    _validate_int_range "MAX_REBLOCKS_PER_LOCK" "$MAX_REBLOCKS_PER_LOCK" 1 50 5
+    _validate_int_range "MAX_LOG_LINES" "$MAX_LOG_LINES" 50 5000 300
+
+    case "$ACTION_MODE" in
+        native|shell) : ;;
+        *)
+            log_msg "WARN" "Invalid ACTION_MODE=$ACTION_MODE; defaulting to native"
+            ACTION_MODE="native"
+            ;;
+    esac
+    case "$PRIVILEGE_BACKEND" in
+        auto|root|shizuku|direct) : ;;
+        *)
+            log_msg "WARN" "Invalid PRIVILEGE_BACKEND=$PRIVILEGE_BACKEND; defaulting to auto"
+            PRIVILEGE_BACKEND="auto"
+            ;;
+    esac
+    case "$LOCK_TRIGGER_MODE" in
+        auto|screen_off|keyguard) : ;;
+        *)
+            log_msg "WARN" "Invalid LOCK_TRIGGER_MODE=$LOCK_TRIGGER_MODE; defaulting to auto"
+            LOCK_TRIGGER_MODE="auto"
+            ;;
+    esac
+}
+
+get_boot_id() {
+    if [ -r "$PF_BOOT_ID_FILE" ]; then
+        tr -d '\r\n ' < "$PF_BOOT_ID_FILE" 2>/dev/null || echo ""
+    else
+        echo ""
+    fi
 }
 
 load_state() {
@@ -905,9 +1020,30 @@ get_foreground_pkg() {
     if [ -n "$_line" ]; then
         _pkg=$(echo "$_line" | sed -nE 's/.*[[:space:]]([A-Za-z0-9._-]+)\/[A-Za-z0-9._$-]+.*/\1/p' | head -n 1 | tr -d '\r ')
     fi
-    _pkg=$(echo "$_line" | sed -nE 's/.*[[:space:]]([A-Za-z0-9._-]+)\/[A-Za-z0-9._$-]+.*/\1/p' | head -n 1 | tr -d '\r ')
-    echo "$_pkg"
-    [ -n "$_pkg" ]
+    if [ -z "$_pkg" ]; then
+        _line=$(grep -E 'mFocusedApp=' "$_f" 2>/dev/null | grep -v 'mFocusedApp=null' | head -n 1)
+        if [ -n "$_line" ]; then
+            _pkg=$(echo "$_line" | sed -nE 's/.*[[:space:]]([A-Za-z0-9._-]+)\/[A-Za-z0-9._$-]+.*/\1/p' | head -n 1 | tr -d '\r ')
+        fi
+    fi
+    if [ -z "$_pkg" ]; then
+        _line=$(grep -E 'topDisplayFocusedRootTask=|mLastFocusedRootTask=' "$_f" 2>/dev/null | head -n 1)
+        if [ -n "$_line" ]; then
+            _pkg=$(echo "$_line" | sed -nE 's/.*A=[0-9]+:([A-Za-z0-9._-]+).*/\1/p' | head -n 1 | tr -d '\r ')
+        fi
+    fi
+    if [ -z "$_pkg" ]; then
+        _line=$(grep -E 'mLastPausedActivity:' "$_f" 2>/dev/null | grep -v 'isRemovalRequested' | head -n 1)
+        if [ -n "$_line" ]; then
+            _pkg=$(echo "$_line" | sed -nE 's/.*[[:space:]]([A-Za-z0-9._-]+)\/[A-Za-z0-9._$-]+.*/\1/p' | head -n 1 | tr -d '\r ')
+        fi
+    fi
+    if [ -n "$_pkg" ]; then
+        echo "$_pkg"
+        return 0
+    fi
+    echo ""
+    return 1
 }
 
 is_exempt_app_foreground() {
@@ -1408,6 +1544,9 @@ cmd_lock_sensors() {
     fi
     acquire_lock || return 1
     load_state
+    _fg_dbg=$(get_foreground_pkg || true)
+    [ -z "$_fg_dbg" ] && _fg_dbg="none"
+    log_msg "INFO" "lock-sensors start (gen=$_LOCK_GEN screen=$PF_ENV_SCREEN keyg=$PF_ENV_KEYG fg=$_fg_dbg)"
     if is_superseded; then
         return 0
     fi
@@ -2080,7 +2219,8 @@ cmd_plan_lock() {
     fi
     acquire_lock || return 1
     load_state
-    if is_superseded || ! is_screen_locked || is_exempt_app_foreground; then
+    log_msg "INFO" "plan-lock start (gen=$_LOCK_GEN screen=$PF_ENV_SCREEN keyg=$PF_ENV_KEYG chg=$PF_ENV_CHARGING bt_conn=$PF_ENV_BT_CONN)"
+    if is_superseded; then
         clear_pending
         log_msg "INFO" "plan-lock result: MODE=skip reason=superseded"
         echo "MODE=skip"
@@ -2744,6 +2884,7 @@ cmd_status() {
 ENABLED=$ENABLED
 PRIVILEGE_BACKEND=$PRIVILEGE_BACKEND (active=$(detect_backend))
 ACTION_MODE=$ACTION_MODE (effective=$(effective_action_mode))
+LOCK_TRIGGER_MODE=$LOCK_TRIGGER_MODE (immediate_compat=$SCREEN_LOCK_IMMEDIATE_COMPAT)
 LOCK_DELAY=$LOCK_DELAY
 UNLOCK_DELAY=$UNLOCK_DELAY
 RESTORE_ONLY_IF_BY_APP=$RESTORE_ONLY_IF_BY_APP
@@ -2804,7 +2945,9 @@ _conf_key_type() {
             echo "action_mode" ;;
         PRIVILEGE_BACKEND)
             echo "backend" ;;
-        EXEMPT_APPS|BATTERY_SAVER_EXEMPT_APPS|WIFI_EXEMPT_SSIDS)
+        LOCK_TRIGGER_MODE)
+            echo "lock_trigger_mode" ;;
+        EXEMPT_APPS|APP_FEATURE_EXEMPTIONS|BATTERY_SAVER_EXEMPT_APPS|BATTERY_SAVER_ALWAYS_WHITELIST_APPS|WIFI_EXEMPT_SSIDS)
             echo "str" ;;
         *)
             echo "invalid" ;;
@@ -2816,6 +2959,8 @@ _get_conf_val() {
         ENABLED) echo "$ENABLED" ;;
         PRIVILEGE_BACKEND) echo "$PRIVILEGE_BACKEND" ;;
         ACTION_MODE) echo "$ACTION_MODE" ;;
+        LOCK_TRIGGER_MODE) echo "$LOCK_TRIGGER_MODE" ;;
+        SCREEN_LOCK_IMMEDIATE_COMPAT) echo "$SCREEN_LOCK_IMMEDIATE_COMPAT" ;;
         KEEP_OFF_WHILE_LOCKED) echo "$KEEP_OFF_WHILE_LOCKED" ;;
         MAX_REBLOCKS_PER_LOCK) echo "$MAX_REBLOCKS_PER_LOCK" ;;
         LOCK_DELAY) echo "$LOCK_DELAY" ;;
@@ -3028,6 +3173,15 @@ cmd_config_action() {
             esac
             _write_conf_kv "$_ak" "$_new" || return $?
             echo "TOGGLED|PRIVILEGE_BACKEND=${_new}"
+            ;;
+        lock_trigger_mode)
+            case "$_cur" in
+                auto) _new="screen_off" ;;
+                screen_off) _new="keyguard" ;;
+                *) _new="auto" ;;
+            esac
+            _write_conf_kv "$_ak" "$_new" || return $?
+            echo "TOGGLED|LOCK_TRIGGER_MODE=${_new}"
             ;;
         int|str)
             echo "PROMPT|${_cur}"
