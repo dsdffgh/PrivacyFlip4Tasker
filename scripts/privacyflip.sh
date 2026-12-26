@@ -9,6 +9,8 @@ PF_LOCKDIR="${PF_LOCKDIR:-$(dirname "$PF_STATE")/.privacyflip.lock}"
 PF_GEN_FILE="${PF_GEN_FILE:-$(dirname "$PF_STATE")/.privacyflip.unlock_gen}"
 PF_PENDING_FILE="${PF_PENDING_FILE:-$(dirname "$PF_STATE")/.privacyflip.pending}"
 PF_SLEEP_CMD="${PF_SLEEP_CMD:-sleep}"
+PF_BOOT_ID_FILE="${PF_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+PF_LOCK_STALE_SEC="${PF_LOCK_STALE_SEC:-180}"
 
 # Optional Tasker native state overrides (avoid fragile dumpsys parsing when provided)
 PF_ENV_BT_CONN="${PF_ENV_BT_CONN:-}"
@@ -90,10 +92,13 @@ BY_APP_BATTERY_SAVER=0
 BY_APP_BS_CONSTANTS=0
 ORIG_BS_CONSTANTS=""
 REBLOCK_RUNS=0
+STATE_BOOT_ID=""
+STATE_LOCK_GEN=""
 
 # Internal runtime state
 _CACHE_DIR=""
 _LOCK_HELD=0
+_LOCK_TOKEN=""
 _LOCK_GEN=""
 _RESOLVED_BACKEND=""
 
@@ -120,11 +125,17 @@ init_cache_dir() {
 }
 
 release_lock() {
-    if [ "$_LOCK_HELD" = "1" ] && [ -d "$PF_LOCKDIR" ]; then
-        rm -f "$PF_LOCKDIR/pid" "$PF_LOCKDIR/ts" 2>/dev/null || true
-        rmdir "$PF_LOCKDIR" 2>/dev/null || true
+    if [ "$_LOCK_HELD" = "1" ] && [ -n "$_LOCK_TOKEN" ] && [ -f "$PF_LOCKDIR/token" ]; then
+        _cur_tok=$(tr -d '\r ' < "$PF_LOCKDIR/token" 2>/dev/null || echo "")
+        if [ "$_cur_tok" = "$_LOCK_TOKEN" ]; then
+            rm -f "$PF_LOCKDIR/pid" "$PF_LOCKDIR/ts" "$PF_LOCKDIR/token" 2>/dev/null || true
+            rmdir "$PF_LOCKDIR" 2>/dev/null || true
+        else
+            log_msg "WARN" "release_lock skipped: lock ownership changed"
+        fi
     fi
     _LOCK_HELD=0
+    _LOCK_TOKEN=""
 }
 
 cleanup() {
@@ -138,26 +149,60 @@ trap cleanup EXIT INT TERM
 
 acquire_lock() {
     ensure_parent_dir "$PF_LOCKDIR"
+    _stale_sec="$PF_LOCK_STALE_SEC"
+    case "$_stale_sec" in
+        ''|*[!0-9]*) _stale_sec=180 ;;
+    esac
     _tries=0
     while [ "$_tries" -lt 10 ]; do
         if mkdir "$PF_LOCKDIR" 2>/dev/null; then
+            _LOCK_TOKEN="$$_$(date +%s 2>/dev/null || echo 0)_${_tries}"
             echo "$$" > "$PF_LOCKDIR/pid" 2>/dev/null || true
             date +%s > "$PF_LOCKDIR/ts" 2>/dev/null || true
+            echo "$_LOCK_TOKEN" > "$PF_LOCKDIR/token" 2>/dev/null || true
             _LOCK_HELD=1
             return 0
         fi
-        # Reclaim stale lock older than 60s
-        if [ -f "$PF_LOCKDIR/ts" ]; then
+        # Reclaim dead-PID lock immediately or stale lock older than PF_LOCK_STALE_SEC atomically
+        _reclaim=0
+        _lpid=""
+        if [ -f "$PF_LOCKDIR/pid" ]; then
+            _lpid=$(tr -d '\r ' < "$PF_LOCKDIR/pid" 2>/dev/null || echo "")
+            case "$_lpid" in
+                ''|*[!0-9]*) _lpid="" ;;
+            esac
+            if [ -n "$_lpid" ] && [ "$_lpid" -gt 0 ] 2>/dev/null; then
+                _kerr=$(kill -0 "$_lpid" 2>&1)
+                _krc=$?
+                if [ "$_krc" -eq 0 ]; then
+                    _pid_alive=1
+                else
+                    case "$_kerr" in
+                        *perm*|*Perm*) _pid_alive=1 ;;
+                        *) _pid_alive=0 ;;
+                    esac
+                fi
+                if [ "$_pid_alive" = "0" ]; then
+                    _reclaim=1
+                fi
+            fi
+        fi
+        if [ "$_reclaim" = "0" ] && [ -f "$PF_LOCKDIR/ts" ]; then
             _now=$(date +%s 2>/dev/null || echo 0)
             _lts=$(tr -d '\r ' < "$PF_LOCKDIR/ts" 2>/dev/null || echo 0)
             case "$_lts" in
                 ''|*[!0-9]*) _lts=0 ;;
             esac
-            if [ "$_now" -gt 0 ] && [ "$_lts" -gt 0 ] && [ $((_now - _lts)) -gt 60 ]; then
-                rm -f "$PF_LOCKDIR/pid" "$PF_LOCKDIR/ts" 2>/dev/null || true
-                rmdir "$PF_LOCKDIR" 2>/dev/null || true
-                continue
+            if [ "$_now" -gt 0 ] && [ "$_lts" -gt 0 ] && [ $((_now - _lts)) -gt "$_stale_sec" ]; then
+                _reclaim=1
             fi
+        fi
+        if [ "$_reclaim" = "1" ]; then
+            _rec_dir="${PF_LOCKDIR}.reclaim.$$"
+            if mv "$PF_LOCKDIR" "$_rec_dir" 2>/dev/null; then
+                rm -rf "$_rec_dir" 2>/dev/null || true
+            fi
+            continue
         fi
         "$PF_SLEEP_CMD" 0.2 2>/dev/null || sleep 1
         _tries=$((_tries + 1))
@@ -288,22 +333,27 @@ _assign_kv() {
             BY_APP_BS_CONSTANTS) BY_APP_BS_CONSTANTS="$_v" ;;
             ORIG_BS_CONSTANTS) ORIG_BS_CONSTANTS="$_v" ;;
             REBLOCK_RUNS) REBLOCK_RUNS="$_v" ;;
+            STATE_BOOT_ID) STATE_BOOT_ID="$_v" ;;
+            STATE_LOCK_GEN) STATE_LOCK_GEN="$_v" ;;
         esac
     elif [ "$_scope" = "pending" ]; then
         case "$_k" in
             PENDING_OP) PENDING_OP="$_v" ;;
             PENDING_GEN) PENDING_GEN="$_v" ;;
+            PENDING_ID) PENDING_ID="$_v" ;;
             PENDING_ITEMS) PENDING_ITEMS="$_v" ;;
         esac
     fi
 }
+
+_PF_CR=$(printf '\r')
 
 _load_kv_file() {
     _path="$1"
     _scope="$2"
     [ -f "$_path" ] || return 0
     while IFS= read -r _raw || [ -n "$_raw" ]; do
-        _line=$(echo "$_raw" | tr -d '\r')
+        _line="${_raw%$_PF_CR}"
         # Trim leading/trailing whitespace
         _line="${_line#"${_line%%[![:space:]]*}"}"
         _line="${_line%"${_line##*[![:space:]]}"}"
@@ -314,7 +364,10 @@ _load_kv_file() {
                 _v="${_line#*=}"
                 _k="${_k%"${_k##*[![:space:]]}"}"
                 _v="${_v#"${_v%%[![:space:]]*}"}"
-                _v=$(_strip_quotes "$_v")
+                case "$_v" in
+                    \"*\") _v="${_v#\"}"; _v="${_v%\"}" ;;
+                    \'*\') _v="${_v#\'}"; _v="${_v%\'}" ;;
+                esac
                 _assign_kv "$_scope" "$_k" "$_v"
                 ;;
         esac
@@ -341,17 +394,20 @@ effective_action_mode() {
 
 PENDING_OP=""
 PENDING_GEN=""
+PENDING_ID=""
 PENDING_ITEMS=""
 
 save_pending() {
     _op="$1"
     _gen="$2"
-    _items="$3"
+    _id="$3"
+    _items="$4"
     ensure_parent_dir "$PF_PENDING_FILE"
     _tmp="${PF_PENDING_FILE}.tmp.$$"
     cat > "$_tmp" <<EOF
 PENDING_OP=$_op
 PENDING_GEN=$_gen
+PENDING_ID=$_id
 PENDING_ITEMS=$_items
 EOF
     mv -f "$_tmp" "$PF_PENDING_FILE"
@@ -360,6 +416,7 @@ EOF
 load_pending() {
     PENDING_OP=""
     PENDING_GEN=""
+    PENDING_ID=""
     PENDING_ITEMS=""
     _load_kv_file "$PF_PENDING_FILE" "pending"
 }
@@ -413,6 +470,8 @@ reconcile_interrupted_pending_on_unlock() {
 
 save_state() {
     ensure_parent_dir "$PF_STATE"
+    _cur_boot=$(get_boot_id)
+    [ -n "$_cur_boot" ] && STATE_BOOT_ID="$_cur_boot"
     _tmp="${PF_STATE}.tmp.$$"
     cat > "$_tmp" <<EOF
 BY_APP_WIFI=$BY_APP_WIFI
@@ -427,6 +486,8 @@ BY_APP_BATTERY_SAVER=$BY_APP_BATTERY_SAVER
 BY_APP_BS_CONSTANTS=$BY_APP_BS_CONSTANTS
 ORIG_BS_CONSTANTS=$ORIG_BS_CONSTANTS
 REBLOCK_RUNS=$REBLOCK_RUNS
+STATE_BOOT_ID=$STATE_BOOT_ID
+STATE_LOCK_GEN=$STATE_LOCK_GEN
 EOF
     mv -f "$_tmp" "$PF_STATE"
 }
@@ -510,10 +571,23 @@ has_privilege() {
     [ "$_b" != "none" ]
 }
 
+_sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 run_priv() {
     _b=$(detect_backend)
     if [ "$_b" = "root-su" ]; then
-        su -c "$*"
+        _qcmd=""
+        for _arg in "$@"; do
+            _qa=$(_sh_quote "$_arg")
+            if [ -z "$_qcmd" ]; then
+                _qcmd="$_qa"
+            else
+                _qcmd="$_qcmd $_qa"
+            fi
+        done
+        su -c "$_qcmd"
     else
         "$@"
     fi
@@ -767,24 +841,69 @@ get_battery_saver_state() {
 
 # ---------- Smart detection & exemption checks (0 = true, 1 = false) ----------
 is_screen_locked() {
-    _pf=$(cached_dumpsys power)
-    _pwr=$(grep -m1 'mWakefulness=' "$_pf" 2>/dev/null)
-    case "$_pwr" in
-        *Asleep*|*Dozing*) return 0 ;;
+    case "$LOCK_TRIGGER_MODE" in
+        screen_off)
+            if [ "$PF_ENV_SCREEN" = "off" ]; then return 0; fi
+            if [ "$PF_ENV_SCREEN" = "on" ]; then return 1; fi
+            _pf=$(cached_dumpsys power)
+            if [ ! -s "$_pf" ]; then
+                log_msg "WARN" "is_screen_locked: dumpsys power empty; fail-closed (locked)"
+                return 0
+            fi
+            _pwr=$(grep -m1 'mWakefulness=' "$_pf" 2>/dev/null)
+            case "$_pwr" in
+                *Asleep*|*Dozing*) return 0 ;;
+                *mWakefulness=*) return 1 ;;
+            esac
+            return 0
+            ;;
+        keyguard)
+            if [ "$PF_ENV_KEYG" = "on" ]; then return 0; fi
+            if [ "$PF_ENV_KEYG" = "off" ]; then return 1; fi
+            _wf=$(cached_dumpsys window)
+            if [ ! -s "$_wf" ]; then
+                log_msg "WARN" "is_screen_locked: dumpsys window empty; fail-closed (locked)"
+                return 0
+            fi
+            if grep -Eq 'mDreamingLockscreen=true|isStatusBarKeyguard=true|mShowingLockscreen=true' "$_wf" 2>/dev/null; then
+                return 0
+            fi
+            return 1
+            ;;
+        *)
+            if [ "$SCREEN_LOCK_IMMEDIATE_COMPAT" = "1" ] && [ "$PF_ENV_SCREEN" = "off" ]; then
+                return 0
+            fi
+            if [ "$PF_ENV_KEYG" = "on" ]; then
+                return 0
+            fi
+            _pf=$(cached_dumpsys power)
+            _pwr=$(grep -m1 'mWakefulness=' "$_pf" 2>/dev/null)
+            case "$_pwr" in
+                *Asleep*|*Dozing*) return 0 ;;
+            esac
+            _wf=$(cached_dumpsys window)
+            if grep -Eq 'mDreamingLockscreen=true|isStatusBarKeyguard=true|mShowingLockscreen=true' "$_wf" 2>/dev/null; then
+                return 0
+            fi
+            if [ ! -s "$_pf" ] && [ ! -s "$_wf" ]; then
+                if [ "$PF_ENV_SCREEN" = "on" ] && [ "$PF_ENV_KEYG" = "off" ]; then
+                    return 1
+                fi
+                log_msg "WARN" "is_screen_locked: power & window dumpsys empty; fail-closed (locked)"
+                return 0
+            fi
+            return 1
+            ;;
     esac
-    _wf=$(cached_dumpsys window)
-    if grep -Eq 'mDreamingLockscreen=true|isStatusBarKeyguard=true|mShowingLockscreen=true' "$_wf" 2>/dev/null; then
-        return 0
-    fi
-    return 1
 }
 
 get_foreground_pkg() {
     _f=$(cached_dumpsys activity activities)
     _line=$(grep -E 'mResumedActivity|topResumedActivity' "$_f" 2>/dev/null | head -n 1)
-    if [ -z "$_line" ]; then
-        echo ""
-        return 1
+    _pkg=""
+    if [ -n "$_line" ]; then
+        _pkg=$(echo "$_line" | sed -nE 's/.*[[:space:]]([A-Za-z0-9._-]+)\/[A-Za-z0-9._$-]+.*/\1/p' | head -n 1 | tr -d '\r ')
     fi
     _pkg=$(echo "$_line" | sed -nE 's/.*[[:space:]]([A-Za-z0-9._-]+)\/[A-Za-z0-9._$-]+.*/\1/p' | head -n 1 | tr -d '\r ')
     echo "$_pkg"
@@ -834,37 +953,85 @@ is_wifi_ssid_exempt() {
     return 1
 }
 
-is_wifi_connected() {
-    if [ "$PF_ENV_WIFI_CONN" = "1" ]; then return 0; fi
-    if [ "$PF_ENV_WIFI_CONN" = "0" ]; then return 1; fi
+# ---------- Tri-state usage checks (stdout: active | inactive | unknown) ----------
+_should_skip_by_usage() {
+    _check_fn="$1"
+    _label="$2"
+    _ust=$($_check_fn)
+    case "$_ust" in
+        active)
+            log_msg "INFO" "$_label skipped (active/in use)"
+            return 0
+            ;;
+        unknown)
+            log_msg "WARN" "$_label skipped (state unknown - fail-safe)"
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+check_wifi_connected() {
+    if [ "$PF_ENV_WIFI_CONN" = "1" ]; then echo "active"; return 0; fi
+    if [ "$PF_ENV_WIFI_CONN" = "0" ]; then echo "inactive"; return 0; fi
     _f=$(cached_dumpsys connectivity)
+    if [ ! -s "$_f" ]; then
+        echo "unknown"
+        return 0
+    fi
     _out=$(grep -E 'WIFI.*(CONNECTED|state)' "$_f" 2>/dev/null | head -n 5 | tr '[:lower:]' '[:upper:]')
     if echo "$_out" | grep -Eq 'WIFI.*CONNECTED'; then
+        echo "active"
         return 0
     fi
     if echo "$_out" | grep -q 'TRANSPORTS: WIFI' && echo "$_out" | grep -q 'VALIDATED'; then
+        echo "active"
         return 0
     fi
-    return 1
+    if grep -Eiq 'NetworkAgentInfo|Active default network|Current Networks|NetworkRequest|mNetworkInfo|Transports:' "$_f" 2>/dev/null; then
+        echo "inactive"
+    else
+        echo "unknown"
+    fi
 }
 
-is_bt_connected() {
+is_wifi_connected() {
+    [ "$(check_wifi_connected)" = "active" ]
+}
+
+check_bt_connected() {
     # Prefer Tasker native Bluetooth Connected state when passed
-    if [ "$PF_ENV_BT_CONN" = "1" ]; then return 0; fi
-    if [ "$PF_ENV_BT_CONN" = "0" ]; then return 1; fi
+    if [ "$PF_ENV_BT_CONN" = "1" ]; then echo "active"; return 0; fi
+    if [ "$PF_ENV_BT_CONN" = "0" ]; then echo "inactive"; return 0; fi
     _f=$(cached_dumpsys bluetooth_manager)
-    if grep -Eiq '^ *ConnectionState:[[:space:]]*STATE_CONNECTED|^ *mConnectionState=2' "$_f" 2>/dev/null; then
+    if [ -s "$_f" ] && grep -Eiq '^ *ConnectionState:[[:space:]]*STATE_CONNECTED|^ *mConnectionState=2' "$_f" 2>/dev/null; then
+        echo "active"
         return 0
     fi
     _af=$(cached_dumpsys audio)
-    if grep -Eiq 'Devices:.*(bt_a2dp|bt_sco|ble_headset|ble_speaker|ble_broadcast)' "$_af" 2>/dev/null; then
+    if [ -s "$_af" ] && grep -Eiq 'Devices:.*(bt_a2dp|bt_sco|ble_headset|ble_speaker|ble_broadcast)' "$_af" 2>/dev/null; then
+        echo "active"
         return 0
     fi
-    return 1
+    if [ -s "$_f" ] && grep -Eiq '^ *state:|^ *enabled:|^ *ConnectionState:|^ *mConnectionState=' "$_f" 2>/dev/null; then
+        echo "inactive"
+    else
+        echo "unknown"
+    fi
 }
 
-is_location_in_use() {
+is_bt_connected() {
+    [ "$(check_bt_connected)" = "active" ]
+}
+
+check_location_in_use() {
     _f=$(cached_dumpsys appops)
+    if [ ! -s "$_f" ]; then
+        echo "unknown"
+        return 0
+    fi
     _out=$(awk '
         /^    Package / {
             pkg = $0
@@ -894,16 +1061,28 @@ is_location_in_use() {
             }
         }
     ' "$_f" 2>/dev/null)
-    [ -n "$_out" ] || return 1
+    if [ -z "$_out" ]; then
+        echo "unknown"
+        return 0
+    fi
     case "$_out" in
-        *NONE*|*NOBLOCKS*) return 1 ;;
-        *) return 0 ;;
+        *NOBLOCKS*) echo "unknown" ;;
+        *NONE*) echo "inactive" ;;
+        *) echo "active" ;;
     esac
 }
 
+is_location_in_use() {
+    [ "$(check_location_in_use)" = "active" ]
+}
+
 # Parse ONLY active players under PlaybackActivityMonitor (ignore historical events: log).
-is_media_playing() {
+check_media_playing() {
     _f=$(cached_dumpsys audio)
+    if [ ! -s "$_f" ]; then
+        echo "unknown"
+        return 0
+    fi
     _hit=$(awk '
         /PlaybackActivityMonitor/ { inpb = 1; inplayers = 0; next }
         inpb && /^[[:space:]]*players:/ { inplayers = 1; next }
@@ -912,13 +1091,28 @@ is_media_playing() {
         /isMusicActive=true/ { found = 1; print; exit }
         END { if (found==0) exit 1 }
     ' "$_f" 2>/dev/null)
-    [ -n "$_hit" ]
+    if [ -n "$_hit" ]; then
+        echo "active"
+    elif grep -Eiq 'PlaybackActivityMonitor|isMusicActive=' "$_f" 2>/dev/null; then
+        echo "inactive"
+    else
+        echo "unknown"
+    fi
+}
+
+is_media_playing() {
+    [ "$(check_media_playing)" = "active" ]
 }
 
 # Parse ONLY current audio mode owner and active RecordingActivityMonitor section (ignore historical events: log).
-is_mic_in_use() {
+check_mic_in_use() {
     _f=$(cached_dumpsys audio)
+    if [ ! -s "$_f" ]; then
+        echo "unknown"
+        return 0
+    fi
     if grep -Eiq 'mAudioModeOwner:.*mMode=(2|3|MODE_IN_CALL|MODE_IN_COMMUNICATION)|^mode=MODE_IN_CALL|^mode=MODE_IN_COMMUNICATION|^mode:MODE_IN_CALL|^mode:MODE_IN_COMMUNICATION' "$_f" 2>/dev/null; then
+        echo "active"
         return 0
     fi
     _rec=$(awk '
@@ -934,15 +1128,26 @@ is_mic_in_use() {
         }
         END { if (found==0) exit 1 }
     ' "$_f" 2>/dev/null)
-    [ -n "$_rec" ]
+    if [ -n "$_rec" ]; then
+        echo "active"
+    elif grep -Eiq 'mAudioModeOwner|RecordingActivityMonitor|Audio mode:' "$_f" 2>/dev/null; then
+        echo "inactive"
+    else
+        echo "unknown"
+    fi
 }
 
-is_charging() {
+is_mic_in_use() {
+    [ "$(check_mic_in_use)" = "active" ]
+}
+
+check_charging() {
     # Prefer Tasker native Power state when passed
-    if [ "$PF_ENV_CHARGING" = "1" ]; then return 0; fi
-    if [ "$PF_ENV_CHARGING" = "0" ]; then return 1; fi
+    if [ "$PF_ENV_CHARGING" = "1" ]; then echo "active"; return 0; fi
+    if [ "$PF_ENV_CHARGING" = "0" ]; then echo "inactive"; return 0; fi
     _f=$(cached_dumpsys power)
-    if grep -m1 'mIsPowered=' "$_f" 2>/dev/null | grep -iq 'mIsPowered=true'; then
+    if [ ! -s "$_f" ]; then
+        echo "unknown"
         return 0
     fi
     return 1
@@ -956,7 +1161,6 @@ is_bs_exempt_app_running() {
         log_msg "INFO" "Battery Saver exempt foreground app active: $_fg"
         return 0
     fi
-    _sf=$(cached_dumpsys activity services)
     _old_ifs="$IFS"
     set -f
     IFS=','
@@ -964,21 +1168,7 @@ is_bs_exempt_app_running() {
         _pkg="${_pkg#"${_pkg%%[![:space:]]*}"}"
         _pkg="${_pkg%"${_pkg##*[![:space:]]}"}"
         [ -z "$_pkg" ] && continue
-        if awk -v target="$_pkg" '
-            /ServiceRecord\{/ {
-                in_target = (index($0, " " target "/") > 0)
-                next
-            }
-            /^  \* / {
-                in_target = 0
-                next
-            }
-            in_target && /isForeground=true/ {
-                found = 1
-                exit
-            }
-            END { if (found == 0) exit 1 }
-        ' "$_sf" 2>/dev/null; then
+        if is_pkg_running_fgs "$_pkg"; then
             IFS="$_old_ifs"
             set +f
             log_msg "INFO" "Battery Saver exempt foreground service active: $_pkg"
@@ -1234,10 +1424,8 @@ cmd_lock_sensors() {
                 BY_APP_CAMERA=1
                 log_msg "INFO" "Camera disabled on lock"
             else
-                log_msg "WARN" "Camera did not read back as disabled; ownership not claimed"
+                log_msg "INFO" "Camera skipped (state=$_cam)"
             fi
-        else
-            log_msg "INFO" "Camera skipped (state=$_cam)"
         fi
     fi
 
@@ -1257,7 +1445,11 @@ cmd_lock_sensors() {
                     BY_APP_MIC=1
                     log_msg "INFO" "Microphone disabled on lock"
                 else
-                    log_msg "WARN" "Microphone did not read back as disabled; ownership not claimed"
+                    if [ "$SCREEN_LOCK_IMMEDIATE_COMPAT" = "1" ]; then
+                        log_msg "WARN" "Microphone did not read back as disabled (Android may block sensor_privacy under immediate keyguard lock; radios/services will continue); ownership not claimed"
+                    else
+                        log_msg "WARN" "Microphone did not read back as disabled; ownership not claimed"
+                    fi
                 fi
             else
                 log_msg "INFO" "Microphone skipped (state=$_mic)"
@@ -1266,6 +1458,7 @@ cmd_lock_sensors() {
     fi
 
     save_state
+    return 0
 }
 
 _lock_abort_if_stale() {
@@ -1300,8 +1493,9 @@ cmd_lock() {
         return 0
     fi
 
-    # Fresh lock cycle resets the reblock counter
+    # Fresh lock cycle resets the reblock counter and records generation
     REBLOCK_RUNS=0
+    [ -n "$_LOCK_GEN" ] && STATE_LOCK_GEN="$_LOCK_GEN"
 
     _hotspot=0
     if is_hotspot_active; then
@@ -1316,8 +1510,8 @@ cmd_lock() {
         elif is_wifi_ssid_exempt; then
             _ssid=$(get_wifi_ssid)
             log_msg "INFO" "Wi-Fi skipped (exempt SSID: $_ssid)"
-        elif [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && is_wifi_connected; then
-            log_msg "INFO" "Wi-Fi skipped (connected)"
+        elif [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_wifi_connected "Wi-Fi"; then
+            :
         else
             _ws=$(get_wifi_state)
             if [ "$_ws" = "enabled" ]; then
@@ -1413,10 +1607,8 @@ cmd_lock() {
                 BY_APP_NFC=1
                 log_msg "INFO" "NFC disabled on lock"
             else
-                log_msg "WARN" "NFC did not read back as disabled; ownership not claimed"
+                log_msg "INFO" "NFC skipped (state=$_ns)"
             fi
-        else
-            log_msg "INFO" "NFC skipped (state=$_ns)"
         fi
     fi
 
@@ -1876,11 +2068,13 @@ _append_item() {
 cmd_plan_lock() {
     if [ "$ENABLED" != "1" ]; then
         clear_pending
+        log_msg "INFO" "plan-lock result: MODE=skip reason=disabled"
         echo "MODE=skip"
         return 0
     fi
     if [ "$(effective_action_mode)" = "shell" ]; then
         clear_pending
+        log_msg "INFO" "plan-lock result: MODE=shell"
         echo "MODE=shell"
         return 0
     fi
@@ -1888,6 +2082,19 @@ cmd_plan_lock() {
     load_state
     if is_superseded || ! is_screen_locked || is_exempt_app_foreground; then
         clear_pending
+        log_msg "INFO" "plan-lock result: MODE=skip reason=superseded"
+        echo "MODE=skip"
+        return 0
+    fi
+    if ! is_screen_locked; then
+        clear_pending
+        log_msg "INFO" "plan-lock result: MODE=skip reason=not_locked"
+        echo "MODE=skip"
+        return 0
+    fi
+    if is_exempt_app_foreground; then
+        clear_pending
+        log_msg "INFO" "plan-lock result: MODE=skip reason=exempt_app"
         echo "MODE=skip"
         return 0
     fi
@@ -1930,8 +2137,11 @@ cmd_plan_lock() {
         fi
     fi
 
-    save_pending "lock" "$_LOCK_GEN" "$_plan_items"
+    _plan_id="${_LOCK_GEN:-0}_$$_$(date +%s 2>/dev/null || echo 0)"
+    save_pending "lock" "$_LOCK_GEN" "$_plan_id" "$_plan_items"
+    log_msg "INFO" "plan-lock result: MODE=native id=$_plan_id items=[$_plan_items]"
     echo "MODE=native"
+    echo "PLAN_ID=$_plan_id"
     for _tok in $_plan_items; do
         echo "$_tok"
     done
@@ -2054,25 +2264,39 @@ cmd_commit_lock() {
         log_msg "INFO" "commit-lock skipped: global ENABLED=0"
         return 0
     fi
-    if [ "$(effective_action_mode)" = "shell" ] || [ ! -f "$PF_PENDING_FILE" ]; then
-        cmd_lock
-        return $?
+    acquire_lock || return 1
+    if [ "$(effective_action_mode)" = "shell" ]; then
+        log_msg "WARN" "commit-lock aborted: effective action mode is shell (no implicit fallback)"
+        return 0
+    fi
+    if [ ! -f "$PF_PENDING_FILE" ]; then
+        log_msg "WARN" "commit-lock aborted: pending file missing (no implicit fallback)"
+        return 0
     fi
     load_pending
     if [ "$PENDING_OP" != "lock" ]; then
-        cmd_lock
-        return $?
+        log_msg "WARN" "commit-lock aborted: pending op mismatch (expected=lock actual=$PENDING_OP)"
+        return 0
     fi
-    acquire_lock || return 1
-    load_state
+    if [ -n "$_LOCK_GEN" ] && [ -n "$PENDING_GEN" ] && [ "$PENDING_GEN" != "$_LOCK_GEN" ]; then
+        log_msg "WARN" "commit-lock aborted: pending gen mismatch (expected=$_LOCK_GEN actual=$PENDING_GEN)"
+        return 0
+    fi
+    if [ -n "$PF_ENV_PENDING_ID" ] && [ "$PENDING_ID" != "$PF_ENV_PENDING_ID" ]; then
+        log_msg "WARN" "commit-lock aborted: pending id mismatch (expected=$PF_ENV_PENDING_ID actual=$PENDING_ID)"
+        return 0
+    fi
     _items="$PENDING_ITEMS"
+    log_msg "INFO" "commit-lock start (gen=$_LOCK_GEN pid=$PF_ENV_PENDING_ID items=[$_items])"
     clear_pending
+    load_state
     if is_superseded || ! is_screen_locked; then
         log_msg "INFO" "commit-lock aborted: superseded or screen unlocked"
         save_state
         return 0
     fi
     REBLOCK_RUNS=0
+    [ -n "$_LOCK_GEN" ] && STATE_LOCK_GEN="$_LOCK_GEN"
     for _tok in $_items; do
         _lock_abort_if_stale && return 0
         _commit_one_lock_item "$_tok"
@@ -2126,6 +2350,7 @@ cmd_plan_unlock() {
         [ "$(get_nfc_state)" != "enabled" ] && _append_item "NFC=enable"
     fi
 
+    log_msg "INFO" "plan-unlock result: MODE=native items=[$_plan_items]"
     echo "MODE=native"
     for _tok in $_plan_items; do
         echo "$_tok"
@@ -2202,8 +2427,10 @@ cmd_plan_reblock() {
         fi
     fi
 
-    save_pending "reblock" "$_LOCK_GEN" "$_plan_items"
+    _plan_id="${_LOCK_GEN:-0}_$$_$(date +%s 2>/dev/null || echo 0)"
+    save_pending "reblock" "$_LOCK_GEN" "$_plan_id" "$_plan_items"
     echo "MODE=native"
+    echo "PLAN_ID=$_plan_id"
     for _tok in $_plan_items; do
         echo "$_tok"
     done
@@ -2214,19 +2441,32 @@ cmd_commit_reblock() {
         clear_pending
         return 0
     fi
-    if [ "$(effective_action_mode)" = "shell" ] || [ ! -f "$PF_PENDING_FILE" ]; then
-        cmd_reblock
-        return $?
+    acquire_lock || return 1
+    if [ "$(effective_action_mode)" = "shell" ]; then
+        log_msg "WARN" "commit-reblock aborted: effective action mode is shell (no implicit fallback)"
+        return 0
+    fi
+    if [ ! -f "$PF_PENDING_FILE" ]; then
+        log_msg "WARN" "commit-reblock aborted: pending file missing (no implicit fallback)"
+        return 0
     fi
     load_pending
     if [ "$PENDING_OP" != "reblock" ]; then
-        cmd_reblock
-        return $?
+        log_msg "WARN" "commit-reblock aborted: pending op mismatch (expected=reblock actual=$PENDING_OP)"
+        return 0
     fi
-    acquire_lock || return 1
-    load_state
+    if [ -n "$_LOCK_GEN" ] && [ -n "$PENDING_GEN" ] && [ "$PENDING_GEN" != "$_LOCK_GEN" ]; then
+        log_msg "WARN" "commit-reblock aborted: pending gen mismatch (expected=$_LOCK_GEN actual=$PENDING_GEN)"
+        return 0
+    fi
+    if [ -n "$PF_ENV_PENDING_ID" ] && [ "$PENDING_ID" != "$PF_ENV_PENDING_ID" ]; then
+        log_msg "WARN" "commit-reblock aborted: pending id mismatch (expected=$PF_ENV_PENDING_ID actual=$PENDING_ID)"
+        return 0
+    fi
     _items="$PENDING_ITEMS"
+    log_msg "INFO" "commit-lock start (gen=$_LOCK_GEN pid=$PF_ENV_PENDING_ID items=[$_items])"
     clear_pending
+    load_state
     if is_superseded || ! is_screen_locked; then
         return 0
     fi
@@ -2466,18 +2706,36 @@ cmd_status() {
     is_wifi_ssid_exempt && _ssid_exempt="yes"
     _hotspot="no"
     is_hotspot_active && _hotspot="yes"
-    _wifi_conn="no"
-    is_wifi_connected && _wifi_conn="yes"
-    _bt_conn="no"
-    is_bt_connected && _bt_conn="yes"
-    _loc_use="no"
-    is_location_in_use && _loc_use="yes"
-    _media="no"
-    is_media_playing && _media="yes"
-    _mic_use="no"
-    is_mic_in_use && _mic_use="yes"
-    _chg="no"
-    is_charging && _chg="yes"
+    case "$(check_wifi_connected)" in
+        active) _wifi_conn="yes" ;;
+        inactive) _wifi_conn="no" ;;
+        *) _wifi_conn="unknown" ;;
+    esac
+    case "$(check_bt_connected)" in
+        active) _bt_conn="yes" ;;
+        inactive) _bt_conn="no" ;;
+        *) _bt_conn="unknown" ;;
+    esac
+    case "$(check_location_in_use)" in
+        active) _loc_use="yes" ;;
+        inactive) _loc_use="no" ;;
+        *) _loc_use="unknown" ;;
+    esac
+    case "$(check_media_playing)" in
+        active) _media="yes" ;;
+        inactive) _media="no" ;;
+        *) _media="unknown" ;;
+    esac
+    case "$(check_mic_in_use)" in
+        active) _mic_use="yes" ;;
+        inactive) _mic_use="no" ;;
+        *) _mic_use="unknown" ;;
+    esac
+    case "$(check_charging)" in
+        active) _chg="yes" ;;
+        inactive) _chg="no" ;;
+        *) _chg="unknown" ;;
+    esac
     _bs_ex="no"
     is_bs_exempt_app_running && _bs_ex="yes"
     _fg=$(get_foreground_pkg || true)
@@ -2648,6 +2906,16 @@ _write_conf_kv() {
             esac
             _line_out="${_wk}=\"${_wv}\""
             ;;
+        lock_trigger_mode)
+            case "$_wv" in
+                auto|screen_off|keyguard) : ;;
+                *)
+                    echo "ERR|LOCK_TRIGGER_MODE expects auto|screen_off|keyguard" >&2
+                    return 2
+                    ;;
+            esac
+            _line_out="${_wk}=\"${_wv}\""
+            ;;
         str)
             _line_out="${_wk}=\"${_wv}\""
             ;;
@@ -2687,7 +2955,7 @@ cmd_config_menu() {
             ;;
         *Global*)
             printf '%s\n' \
-                "ENABLED: $(_onoff "$ENABLED") 全局总开关,ACTION_MODE: [$ACTION_MODE] 原生优先或Shell,PRIVILEGE_BACKEND: [$PRIVILEGE_BACKEND] 特权后端,RESTORE_ONLY_IF_BY_APP: $(_onoff "$RESTORE_ONLY_IF_BY_APP") 仅恢复本工具改动项,KEEP_OFF_WHILE_LOCKED: $(_onoff "$KEEP_OFF_WHILE_LOCKED") 锁屏保持关闭,MAX_REBLOCKS_PER_LOCK: [$MAX_REBLOCKS_PER_LOCK] 单次锁屏重关上限,LOCK_DELAY: [${LOCK_DELAY}s] 锁屏延迟,UNLOCK_DELAY: [${UNLOCK_DELAY}s] 解锁延迟,DEBUG_LOG: $(_onoff "$DEBUG_LOG") 调试日志,MAX_LOG_LINES: [$MAX_LOG_LINES] 日志最大行数,<< 返回上级"
+                "ENABLED: $(_onoff "$ENABLED") 全局总开关,ACTION_MODE: [$ACTION_MODE] 原生优先或Shell,PRIVILEGE_BACKEND: [$PRIVILEGE_BACKEND] 特权后端,LOCK_TRIGGER_MODE: [$LOCK_TRIGGER_MODE] 锁屏判定模式,SCREEN_LOCK_IMMEDIATE_COMPAT: $(_onoff "$SCREEN_LOCK_IMMEDIATE_COMPAT") 兼容立即锁屏/无锁屏,RESTORE_ONLY_IF_BY_APP: $(_onoff "$RESTORE_ONLY_IF_BY_APP") 仅恢复本工具改动项,KEEP_OFF_WHILE_LOCKED: $(_onoff "$KEEP_OFF_WHILE_LOCKED") 锁屏保持关闭,MAX_REBLOCKS_PER_LOCK: [$MAX_REBLOCKS_PER_LOCK] 单次锁屏重关上限,LOCK_DELAY: [${LOCK_DELAY}s] 锁屏延迟,UNLOCK_DELAY: [${UNLOCK_DELAY}s] 解锁延迟,DEBUG_LOG: $(_onoff "$DEBUG_LOG") 调试日志,MAX_LOG_LINES: [$MAX_LOG_LINES] 日志最大行数,<< 返回上级"
             ;;
         *"Battery Saver"*)
             printf '%s\n' \
@@ -2783,11 +3051,17 @@ load_state
 _cmd="${1:-status}"
 [ $# -gt 0 ] && shift
 
+load_config
+validate_config
+
 case "$_cmd" in
     config-menu) cmd_config_menu "${1:-root}"; exit $? ;;
     config-action) cmd_config_action "${1:-}"; exit $? ;;
     config-set) cmd_config_set "${1:-}" "${2:-}"; exit $? ;;
 esac
+
+init_cache_dir || true
+load_state
 
 while [ $# -gt 0 ]; do
     case "$1" in

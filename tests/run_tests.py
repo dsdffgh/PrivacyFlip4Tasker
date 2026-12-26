@@ -36,6 +36,7 @@ class PrivacyFlipShellTests(unittest.TestCase):
         self.pf_lockdir = self.tmp / ".privacyflip.lock"
         self.pf_gen_file = self.tmp / ".privacyflip.unlock_gen"
         self.pf_pending_file = self.tmp / ".privacyflip.pending"
+        self.boot_id_file = self.state_dir / "boot_id"
 
         self._write_default_mocks()
         self.write_conf("")
@@ -102,6 +103,7 @@ case "$svc" in
         ;;
     tethering) cat "{sd}/dumpsys_tethering" 2>/dev/null ;;
     connectivity) cat "{sd}/dumpsys_connectivity" 2>/dev/null ;;
+    deviceidle) cat "{sd}/dumpsys_deviceidle_wl" 2>/dev/null || true ;;
     appops) cat "{sd}/dumpsys_appops" 2>/dev/null ;;
     audio) cat "{sd}/dumpsys_audio" 2>/dev/null ;;
     package)
@@ -266,8 +268,16 @@ fi
         (self.state_dir / "dumpsys_tethering").write_text(
             "Tether state:\n  ap0 - AvailableState\n", encoding="utf-8"
         )
-        (self.state_dir / "dumpsys_connectivity").write_text("", encoding="utf-8")
-        (self.state_dir / "dumpsys_appops").write_text("", encoding="utf-8")
+        (self.state_dir / "dumpsys_connectivity").write_text(
+            "Active default network: none\nCurrent Networks:\n", encoding="utf-8"
+        )
+        (self.state_dir / "dumpsys_appops").write_text(
+            "    Package com.example.idle:\n"
+            "      COARSE_LOCATION (allow):\n"
+            "        Access: [fg-s] 2026-01-01 00:00:00.000 (-1h2m3s4ms)\n",
+            encoding="utf-8",
+        )
+        self.boot_id_file.write_text("boot-uuid-1\n", encoding="utf-8")
         # Include historical MODE_IN_CALL & state:started events while CURRENT state is idle
         (self.state_dir / "dumpsys_audio").write_text(
             "  mAudioModeOwner: AudioDeviceBroker$AudioModeInfo[mMode=0, mPid=0, mUid=0, mToken=null]\n"
@@ -297,6 +307,7 @@ fi
         env["PF_LOCKDIR"] = to_posix(self.pf_lockdir)
         env["PF_GEN_FILE"] = to_posix(self.pf_gen_file)
         env["PF_PENDING_FILE"] = to_posix(self.pf_pending_file)
+        env["PF_BOOT_ID_FILE"] = to_posix(self.boot_id_file)
         env["PF_SLEEP_CMD"] = "true"
         env["TMPDIR"] = to_posix(self.tmp)
         if extra_env:
@@ -528,6 +539,7 @@ fi
         # All Run Shell (123) must live inside PF_RunShell with both Root and Shizuku branches
         tasks_by_name = {t.findtext("nme"): t for t in tasks}
         run_shell_task = tasks_by_name["PF_RunShell"]
+        self.assertEqual(run_shell_task.findtext("rty"), "1")
         sh_in_helper = run_shell_task.findall(".//Action[code='123']")
         self.assertEqual(len(sh_in_helper), 2)
         modes = {
@@ -561,6 +573,28 @@ fi
         self.assertGreaterEqual(len(dialog_360), 2)
         for d in dialog_378 + dialog_360:
             self.assertEqual(d.findtext("se"), "false", f"Missing <se>false</se> on dialog code {d.findtext('code')}")
+
+        # Orchestration integrity: KEEP collision policy, local %pf_gen, stop PF_OnReblock, MODE=shell/skip handling
+        on_lock = tasks_by_name["PF_OnLock"]
+        self.assertEqual(on_lock.findtext("rty"), "0")
+        on_lock_xml = ET.tostring(on_lock, encoding="unicode")
+        self.assertIn("%pf_gen", on_lock_xml)
+        self.assertNotIn("%PF_GEN", on_lock_xml)
+        self.assertIn("PF_ENV_PENDING_ID=", on_lock_xml)
+        self.assertIn("*MODE=shell*", on_lock_xml)
+        self.assertIn("PF_ENV_SCREEN=", on_lock_xml)
+        self.assertIn("PF_ENV_KEYG=", on_lock_xml)
+
+        on_unlock = tasks_by_name["PF_OnUnlock"]
+        stop_targets = [a.findtext("./Str[@sr='arg1']") for a in on_unlock.findall(".//Action[code='137']")]
+        self.assertIn("PF_OnLock", stop_targets)
+        self.assertIn("PF_OnReblock", stop_targets)
+
+        on_reblock = tasks_by_name["PF_OnReblock"]
+        on_reblock_xml = ET.tostring(on_reblock, encoding="unicode")
+        self.assertIn("<bool0>Or</bool0>", on_reblock_xml)
+        self.assertIn("PF_ENV_PENDING_ID=", on_reblock_xml)
+        self.assertIn("*MODE=shell*", on_reblock_xml)
 
     def test_12_oppo_android13_real_dumpsys_formats(self):
         # Empty sensor_privacy (header only, never toggled) -> default allowed (enabled)
@@ -953,7 +987,19 @@ fi
         r_ex = self.run_script("config-menu", "[应用豁免] Exemptions")
         self.assertEqual(r_ex.returncode, 0, r_ex.stderr)
         self.assertIn("com.a | com.b", r_ex.stdout)
-        self.assertEqual(len(r_ex.stdout.strip().split(",")), 4)
+        self.assertIn("APP_FEATURE_EXEMPTIONS", r_ex.stdout)
+        self.assertIn("APP_FEATURE_EXEMPT_INCLUDE_FGS", r_ex.stdout)
+        self.assertEqual(len(r_ex.stdout.strip().split(",")), 6)
+
+        # Toggle LOCK_TRIGGER_MODE and SCREEN_LOCK_IMMEDIATE_COMPAT
+        self.assertEqual(self.run_script("config-action", "LOCK_TRIGGER_MODE").stdout.strip(), "TOGGLED|LOCK_TRIGGER_MODE=screen_off")
+        self.assertEqual(self.run_script("config-action", "LOCK_TRIGGER_MODE").stdout.strip(), "TOGGLED|LOCK_TRIGGER_MODE=keyguard")
+        self.assertEqual(self.run_script("config-action", "LOCK_TRIGGER_MODE").stdout.strip(), "TOGGLED|LOCK_TRIGGER_MODE=auto")
+        self.assertEqual(self.run_script("config-action", "SCREEN_LOCK_IMMEDIATE_COMPAT").stdout.strip(), "TOGGLED|SCREEN_LOCK_IMMEDIATE_COMPAT=0")
+        self.assertEqual(self.run_script("config-action", "SCREEN_LOCK_IMMEDIATE_COMPAT").stdout.strip(), "TOGGLED|SCREEN_LOCK_IMMEDIATE_COMPAT=1")
+        r_afe = self.run_script("config-set", "APP_FEATURE_EXEMPTIONS", "com.urbandroid.sleep:bt+mic")
+        self.assertEqual(r_afe.returncode, 0, r_afe.stderr)
+        self.assertIn('APP_FEATURE_EXEMPTIONS="com.urbandroid.sleep:bt+mic"', self.conf_path.read_text(encoding="utf-8"))
 
         r_bs = self.run_script("config-menu", "[省电/暂停应用] Battery Saver")
         self.assertEqual(r_bs.returncode, 0, r_bs.stderr)
@@ -986,6 +1032,234 @@ fi
         self.assertEqual(self.run_script("config-set", "NO_SUCH_KEY", "1").returncode, 2)
         self.assertEqual(self.run_script("config-set", "LOCK_DELAY", "abc").returncode, 2)
 
+    def test_23_pending_id_gen_mismatch_aborts_without_fallback(self):
+        self.write_conf("ACTION_MODE=native\nWIFI_DISABLE_ON_LOCK=1\nWIFI_ONLY_IF_UNUSED=0\nKEEP_OFF_WHILE_LOCKED=1\n")
+
+        # 1) Missing pending file -> commit-lock aborts with WARN, no fallback
+        self.pf_pending_file.unlink(missing_ok=True)
+        r_miss = self.run_script("commit-lock", "--gen", "100")
+        self.assertEqual(r_miss.returncode, 0, r_miss.stderr)
+        self.assertEqual(self.read_calls().strip(), "")
+        self.assertIn("pending file missing", self.pf_log_path.read_text(encoding="utf-8"))
+
+        # 2) Wrong PENDING_OP -> commit-lock aborts and preserves pending file
+        self.pf_pending_file.write_text(
+            "PENDING_OP=reblock\nPENDING_GEN=100\nPENDING_ID=id_rb\nPENDING_ITEMS=WIFI=disable\n",
+            encoding="utf-8",
+        )
+        r_op = self.run_script("commit-lock", "--gen", "100")
+        self.assertEqual(r_op.returncode, 0, r_op.stderr)
+        self.assertEqual(self.read_calls().strip(), "")
+        self.assertTrue(self.pf_pending_file.exists())
+
+        # 3) Wrong PENDING_GEN -> commit-lock aborts and preserves pending file
+        self.pf_pending_file.write_text(
+            "PENDING_OP=lock\nPENDING_GEN=200\nPENDING_ID=id_200\nPENDING_ITEMS=WIFI=disable\n",
+            encoding="utf-8",
+        )
+        r_gen = self.run_script("commit-lock", "--gen", "100")
+        self.assertEqual(r_gen.returncode, 0, r_gen.stderr)
+        self.assertEqual(self.read_calls().strip(), "")
+        self.assertTrue(self.pf_pending_file.exists())
+
+        # 4) Wrong PF_ENV_PENDING_ID -> commit-lock aborts and preserves pending file
+        r_id = self.run_script("commit-lock", "--gen", "200", extra_env={"PF_ENV_PENDING_ID": "id_old"})
+        self.assertEqual(r_id.returncode, 0, r_id.stderr)
+        self.assertEqual(self.read_calls().strip(), "")
+        self.assertTrue(self.pf_pending_file.exists())
+
+        # 5) Wrong PENDING_ID on commit-reblock -> aborts without fallback
+        self.pf_pending_file.write_text(
+            "PENDING_OP=reblock\nPENDING_GEN=300\nPENDING_ID=rb_new\nPENDING_ITEMS=WIFI=disable\n",
+            encoding="utf-8",
+        )
+        r_rb = self.run_script("commit-reblock", "--gen", "300", extra_env={"PF_ENV_PENDING_ID": "rb_old"})
+        self.assertEqual(r_rb.returncode, 0, r_rb.stderr)
+        self.assertEqual(self.read_calls().strip(), "")
+        self.assertTrue(self.pf_pending_file.exists())
+
+        # 6) Matching PLAN_ID commits cleanly
+        rp = self.run_script("plan-lock", "--gen", "400")
+        plan_id = ""
+        for line in rp.stdout.splitlines():
+            if line.startswith("PLAN_ID="):
+                plan_id = line.split("=", 1)[1].strip()
+        self.assertTrue(plan_id)
+        rc = self.run_script("commit-lock", "--gen", "400", extra_env={"PF_ENV_PENDING_ID": plan_id})
+        self.assertEqual(rc.returncode, 0, rc.stderr)
+        self.assertIn("cmd wifi set-wifi-enabled disabled", self.read_calls())
+
+    def test_24_mutex_owner_token_and_dead_pid_reclaim(self):
+        # 1) Dead PID lockdir is reclaimed immediately even if timestamp is fresh
+        self.pf_lockdir.mkdir(parents=True, exist_ok=True)
+        (self.pf_lockdir / "pid").write_text("999999\n", encoding="utf-8")
+        (self.pf_lockdir / "ts").write_text(f"{int(time.time())}\n", encoding="utf-8")
+        (self.pf_lockdir / "token").write_text("dead_tok\n", encoding="utf-8")
+
+        self.write_conf("ACTION_MODE=shell\nWIFI_DISABLE_ON_LOCK=1\nWIFI_ONLY_IF_UNUSED=0\n")
+        r = self.run_script("lock")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("cmd wifi set-wifi-enabled disabled", self.read_calls())
+        self.assertFalse(self.pf_lockdir.exists())
+
+        # 2) Live MSYS2 PID with fresh ts is NOT reclaimed and its token is preserved
+        holder = subprocess.Popen(
+            [MSYS_SH, "-c", "echo $$; /usr/bin/sleep 15"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            live_pid = holder.stdout.readline().strip()
+            self.assertTrue(live_pid.isdigit(), f"Unexpected live_pid: {live_pid!r}")
+            self.pf_lockdir.mkdir(parents=True, exist_ok=True)
+            (self.pf_lockdir / "pid").write_text(f"{live_pid}\n", encoding="utf-8")
+            (self.pf_lockdir / "ts").write_text(f"{int(time.time())}\n", encoding="utf-8")
+            (self.pf_lockdir / "token").write_text("owner_B_tok\n", encoding="utf-8")
+            r_blocked = self.run_script("lock")
+            self.assertEqual(r_blocked.returncode, 1)
+            self.assertTrue(self.pf_lockdir.exists())
+            self.assertEqual((self.pf_lockdir / "token").read_text(encoding="utf-8").strip(), "owner_B_tok")
+        finally:
+            holder.terminate()
+            holder.wait(timeout=5)
+            holder.stdout.close()
+            holder.stderr.close()
+            shutil.rmtree(self.pf_lockdir, ignore_errors=True)
+
+        # 3) Concurrent lock invocations do not leave stale lock or crash
+        (self.state_dir / "dumpsys_wifi").write_text("Wi-Fi is enabled\n", encoding="utf-8")
+        env = os.environ.copy()
+        env["PATH"] = f"{to_posix(self.bin_dir)}:/usr/bin:/bin"
+        env["PF_CONF"] = to_posix(self.conf_path)
+        env["PF_STATE"] = to_posix(self.pf_state_path)
+        env["PF_LOG"] = to_posix(self.pf_log_path)
+        env["PF_LOCKDIR"] = to_posix(self.pf_lockdir)
+        env["PF_GEN_FILE"] = to_posix(self.pf_gen_file)
+        env["PF_PENDING_FILE"] = to_posix(self.pf_pending_file)
+        env["PF_BOOT_ID_FILE"] = to_posix(self.boot_id_file)
+        env["PF_SLEEP_CMD"] = "true"
+        env["TMPDIR"] = to_posix(self.tmp)
+        p1 = subprocess.Popen([MSYS_SH, to_posix(SCRIPT_PATH), "lock"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p2 = subprocess.Popen([MSYS_SH, to_posix(SCRIPT_PATH), "lock"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p1.wait(timeout=30)
+        p2.wait(timeout=30)
+        self.assertIn(0, (p1.returncode, p2.returncode))
+        self.assertFalse(self.pf_lockdir.exists())
+
+    def test_25_tristate_only_if_unused_fail_safe_on_unknown(self):
+        self.write_conf(
+            "ACTION_MODE=shell\n"
+            "WIFI_DISABLE_ON_LOCK=1\nWIFI_ONLY_IF_UNUSED=1\n"
+            "BT_DISABLE_ON_LOCK=1\nBT_ONLY_IF_UNUSED=1\n"
+            "DATA_DISABLE_ON_LOCK=1\nDATA_ONLY_IF_UNUSED=1\n"
+            "LOCATION_DISABLE_ON_LOCK=1\nLOCATION_ONLY_IF_UNUSED=1\n"
+            "MIC_DISABLE_ON_LOCK=1\nMIC_ONLY_IF_UNUSED=1\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\n"
+            "NFC_DISABLE_ON_LOCK=0\nCAMERA_DISABLE_ON_LOCK=0\n"
+        )
+        # Empty/unrecognizable dumpsys outputs for connectivity, appops, audio, and no mIsPowered in power
+        (self.state_dir / "dumpsys_connectivity").write_text("", encoding="utf-8")
+        (self.state_dir / "dumpsys_appops").write_text("garbled output without location blocks\n", encoding="utf-8")
+        (self.state_dir / "dumpsys_audio").write_text("", encoding="utf-8")
+        (self.state_dir / "dumpsys_bt").write_text("  state: ON\n", encoding="utf-8")
+        (self.state_dir / "dumpsys_power").write_text(
+            "mWakefulness=Asleep\nBattery saver state machine:\n  Enabled=false\n", encoding="utf-8"
+        )
+
+        rs = self.run_script("status")
+        self.assertEqual(rs.returncode, 0, rs.stderr)
+        self.assertIn("connected=unknown", rs.stdout)
+        self.assertIn("in_use=unknown", rs.stdout)
+        self.assertIn("media_playing=unknown", rs.stdout)
+        self.assertIn("charging=unknown", rs.stdout)
+
+        # Wi-Fi, Location, Data, Battery Saver must all skip safely (no toggles)
+        self.calls_log.unlink(missing_ok=True)
+        rl = self.run_script("lock")
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        calls = self.read_calls()
+        self.assertNotIn("wifi set-wifi-enabled disabled", calls)
+        self.assertNotIn("svc data disable", calls)
+        self.assertNotIn("location_mode 0", calls)
+        self.assertNotIn("cmd power set-mode 1", calls)
+        log_txt = self.pf_log_path.read_text(encoding="utf-8")
+        self.assertIn("state unknown - fail-safe", log_txt)
+
+        # Mic must also skip safely when audio dump is empty
+        rm = self.run_script("lock-sensors")
+        self.assertEqual(rm.returncode, 0, rm.stderr)
+        sc = self.state_dir / "sensor_changes"
+        sc_txt = sc.read_text(encoding="utf-8") if sc.exists() else ""
+        self.assertNotIn("microphone:1", sc_txt)
+
+        # BT with empty bluetooth_manager dump must also report unknown and skip
+        (self.state_dir / "dumpsys_bt").write_text("", encoding="utf-8")
+        rs2 = self.run_script("status")
+        self.assertIn("bluetooth=unknown (connected=unknown)", rs2.stdout)
+
+    def test_26_run_priv_quoting_and_config_validation(self):
+        # 1) Root su -c quoting prevents command injection from battery_saver_constants
+        pwn_marker = self.tmp / "pwned_marker"
+        (self.state_dir / "su_available").write_text("1\n", encoding="utf-8")
+        (self.state_dir / "setting_global_battery_saver_constants").write_text(
+            f"oem_key=1;touch {to_posix(pwn_marker)}\n", encoding="utf-8"
+        )
+        self.write_conf(
+            "PRIVILEGE_BACKEND=root\nACTION_MODE=shell\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\nBATTERY_SAVER_PAUSE_ALL_APPS=1\n"
+            "WIFI_DISABLE_ON_LOCK=0\nBT_DISABLE_ON_LOCK=0\nLOCATION_DISABLE_ON_LOCK=0\nNFC_DISABLE_ON_LOCK=0\nCAMERA_DISABLE_ON_LOCK=0\n"
+        )
+        r_su = self.run_script("lock")
+        self.assertEqual(r_su.returncode, 0, r_su.stderr)
+        self.assertFalse(pwn_marker.exists(), "Shell injection occurred via run_priv su -c!")
+
+        # 2) validate_config rejects/defaults invalid config values with WARN logs
+        self.write_conf(
+            "MAX_REBLOCKS_PER_LOCK=-1\n"
+            "LOCK_DELAY=abc\n"
+            "ACTION_MODE=bogus\n"
+            "LOCK_TRIGGER_MODE=invalid\n"
+            "PRIVILEGE_BACKEND=magic\n"
+            "WIFI_DISABLE_ON_LOCK=maybe\n"
+        )
+        self.pf_log_path.unlink(missing_ok=True)
+        rs = self.run_script("status")
+        self.assertEqual(rs.returncode, 0, rs.stderr)
+        self.assertIn("ACTION_MODE=native (effective=native)", rs.stdout)
+        self.assertIn("LOCK_TRIGGER_MODE=auto", rs.stdout)
+        self.assertIn("LOCK_DELAY=10", rs.stdout)
+        self.assertIn("runs=0/5", rs.stdout)
+        self.assertIn("PRIVILEGE_BACKEND=auto", rs.stdout)
+        log_txt = self.pf_log_path.read_text(encoding="utf-8")
+        self.assertIn("Invalid int LOCK_DELAY=abc", log_txt)
+        self.assertIn("Invalid int MAX_REBLOCKS_PER_LOCK=-1", log_txt)
+        self.assertIn("Invalid ACTION_MODE=bogus", log_txt)
+        self.assertIn("Invalid LOCK_TRIGGER_MODE=invalid", log_txt)
+        self.assertIn("Invalid bool WIFI_DISABLE_ON_LOCK=maybe", log_txt)
+
+    def test_27_boot_id_reconciliation_clears_stale_ownership(self):
+        self.write_conf("ACTION_MODE=shell\nWIFI_DISABLE_ON_LOCK=1\nWIFI_ONLY_IF_UNUSED=0\nNFC_DISABLE_ON_LOCK=1\nNFC_AUTO_RETRY=0\n")
+        rl = self.run_script("lock")
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        st = self.pf_state_path.read_text(encoding="utf-8")
+        self.assertIn("BY_APP_WIFI=1", st)
+        self.assertIn("STATE_BOOT_ID=boot-uuid-1", st)
+
+        # Simulate device reboot (boot_id changed)
+        self.boot_id_file.write_text("boot-uuid-2\n", encoding="utf-8")
+        self.calls_log.unlink(missing_ok=True)
+        rs = self.run_script("status")
+        self.assertEqual(rs.returncode, 0, rs.stderr)
+        self.assertIn("by_app=wifi:0,bt:0,data:0,loc:0,nfc:0", rs.stdout)
+        st2 = self.pf_state_path.read_text(encoding="utf-8")
+        self.assertIn("BY_APP_WIFI=0", st2)
+        self.assertIn("STATE_BOOT_ID=boot-uuid-2", st2)
+        self.assertIn("boot_id changed", self.pf_log_path.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
