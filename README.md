@@ -83,4 +83,4 @@ Detailed operations, preconditions, and observed outputs are documented in [docs
 
 ## License
 
-Licensed under the [MIT License](LICENSE). Design and status-parsing concepts adapted from [dorumrr/privacyFlip](https://github.com/dorumrr/privacyFlip) (Copyright (c) 2025 Doru Moraru).
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`). Design and status-parsing concepts adapted from [dorumrr/privacyFlip](https://github.com/dorumrr/privacyFlip) (MIT, Copyright (c) 2025 Doru Moraru).

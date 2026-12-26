@@ -83,4 +83,4 @@ python .\tests\run_tests.py
 
 ## 许可协议
 
-本项目遵循 [MIT License](LICENSE)，设计思路与部分状态解析规则参考自 [dorumrr/privacyFlip](https://github.com/dorumrr/privacyFlip)（Copyright (c) 2025 Doru Moraru）。
+本项目遵循 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`），设计思路与部分状态解析规则参考自 [dorumrr/privacyFlip](https://github.com/dorumrr/privacyFlip)（MIT，Copyright (c) 2025 Doru Moraru）。
