@@ -1296,6 +1296,209 @@ fi
         self.assertEqual(rs.returncode, 0, rs.stderr)
         self.assertIn("immediate keyguard lock", self.pf_log_path.read_text(encoding="utf-8"))
 
+    def test_29_per_app_feature_exemptions(self):
+        # Sleep as Android in foreground -> skip BT + Mic, still disable Wi-Fi, NFC, Camera
+        (self.state_dir / "dumpsys_bt").write_text("  state: ON\n", encoding="utf-8")
+        (self.state_dir / "dumpsys_activity").write_text(
+            "topResumedActivity=ActivityRecord{123 u0 com.urbandroid.sleep/.alarmclock.AlarmClock t1}\n",
+            encoding="utf-8",
+        )
+        self.write_conf(
+            "ACTION_MODE=shell\n"
+            "EXEMPT_APPS=\"\"\n"
+            "APP_FEATURE_EXEMPTIONS=\"com.urbandroid.sleep:bt+mic,com.google.android.apps.recorder:mic\"\n"
+            "APP_FEATURE_EXEMPT_INCLUDE_FGS=1\n"
+            "WIFI_DISABLE_ON_LOCK=1\nWIFI_ONLY_IF_UNUSED=0\n"
+            "BT_DISABLE_ON_LOCK=1\nBT_ONLY_IF_UNUSED=0\n"
+            "NFC_DISABLE_ON_LOCK=1\nNFC_AUTO_RETRY=0\n"
+            "CAMERA_DISABLE_ON_LOCK=1\n"
+            "MIC_DISABLE_ON_LOCK=1\nMIC_ONLY_IF_UNUSED=0\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=0\n"
+        )
+        r_sens = self.run_script("lock-sensors")
+        self.assertEqual(r_sens.returncode, 0, r_sens.stderr)
+        sc = (self.state_dir / "sensor_changes").read_text(encoding="utf-8")
+        self.assertIn("camera:1", sc)
+        self.assertNotIn("microphone:1", sc)
+
+        r_lock = self.run_script("lock")
+        self.assertEqual(r_lock.returncode, 0, r_lock.stderr)
+        calls = self.read_calls()
+        self.assertIn("cmd wifi set-wifi-enabled disabled", calls)
+        self.assertIn("cmd nfc disable-nfc", calls)
+        self.assertNotIn("svc bluetooth disable", calls)
+
+        # Recorder running as foreground service (not foreground activity) -> skip Mic only
+        (self.state_dir / "dumpsys_activity").write_text(
+            "topResumedActivity=ActivityRecord{123 u0 com.example.other/.Main t1}\n",
+            encoding="utf-8",
+        )
+        (self.state_dir / "dumpsys_activity_services").write_text(
+            "  * ServiceRecord{123 u0 com.google.android.apps.recorder/.RecordingService c:com.google.android.apps.recorder}\n"
+            "    isForeground=true foregroundId=2\n",
+            encoding="utf-8",
+        )
+        (self.state_dir / "sensor_changes").unlink(missing_ok=True)
+        (self.state_dir / "dumpsys_sensor").write_text(
+            "users=[\n  {\n    user_id=0\n    sensors=[\n"
+            "      {\n        sensor=1\n        toggles={\n          state_type=2\n        }\n      }\n"
+            "      {\n        sensor=2\n        toggles={\n          state_type=2\n        }\n      }\n"
+            "    ]\n  }\n]\n",
+            encoding="utf-8",
+        )
+        r_sens2 = self.run_script("lock-sensors")
+        self.assertEqual(r_sens2.returncode, 0, r_sens2.stderr)
+        sc2 = (self.state_dir / "sensor_changes").read_text(encoding="utf-8")
+        self.assertIn("camera:1", sc2)
+        self.assertNotIn("microphone:1", sc2)
+
+        # APP_FEATURE_EXEMPT_INCLUDE_FGS=0 ignores FGS and disables mic
+        self.write_conf(
+            "ACTION_MODE=shell\n"
+            "APP_FEATURE_EXEMPTIONS=\"com.google.android.apps.recorder:mic\"\n"
+            "APP_FEATURE_EXEMPT_INCLUDE_FGS=0\n"
+            "CAMERA_DISABLE_ON_LOCK=0\n"
+            "MIC_DISABLE_ON_LOCK=1\nMIC_ONLY_IF_UNUSED=0\n"
+        )
+        (self.state_dir / "sensor_changes").unlink(missing_ok=True)
+        r_sens3 = self.run_script("lock-sensors")
+        self.assertEqual(r_sens3.returncode, 0, r_sens3.stderr)
+        sc3 = (self.state_dir / "sensor_changes").read_text(encoding="utf-8")
+        self.assertIn("microphone:1", sc3)
+
+    def test_30_scoped_app_feature_exemptions_and_bs_whitelist(self):
+        rules = (
+            "com.urbandroid.sleep@fg:bt+battery_saver,"
+            "com.urbandroid.sleep@run:mic,"
+            "com.ollix.fogofworld@fg:battery_saver,"
+            "com.ollix.fogofworld@run:location+airplane"
+        )
+        # 1) Sleep as Android running as background FGS only (NOT foreground):
+        #    @run:mic skips mic; @fg:bt+battery_saver does NOT skip bt or battery_saver.
+        (self.state_dir / "dumpsys_bt").write_text("  state: ON\n", encoding="utf-8")
+        (self.state_dir / "dumpsys_activity").write_text(
+            "topResumedActivity=ActivityRecord{123 u0 com.example.other/.Main t1}\n",
+            encoding="utf-8",
+        )
+        (self.state_dir / "dumpsys_activity_services").write_text(
+            "  * ServiceRecord{123 u0 com.urbandroid.sleep/.TrackingService c:com.urbandroid.sleep}\n"
+            "    isForeground=true foregroundId=1\n"
+            "  * ServiceRecord{456 u0 com.ollix.fogofworld/.GpsService c:com.ollix.fogofworld}\n"
+            "    isForeground=true foregroundId=2\n",
+            encoding="utf-8",
+        )
+        self.write_conf(
+            "ACTION_MODE=shell\n"
+            f'APP_FEATURE_EXEMPTIONS="{rules}"\n'
+            "APP_FEATURE_EXEMPT_INCLUDE_FGS=0\n"
+            "WIFI_DISABLE_ON_LOCK=0\n"
+            "BT_DISABLE_ON_LOCK=1\nBT_ONLY_IF_UNUSED=0\n"
+            "LOCATION_DISABLE_ON_LOCK=1\nLOCATION_ONLY_IF_UNUSED=0\n"
+            "AIRPLANE_ENABLE_ON_LOCK=1\n"
+            "NFC_DISABLE_ON_LOCK=0\n"
+            "CAMERA_DISABLE_ON_LOCK=0\n"
+            "MIC_DISABLE_ON_LOCK=1\nMIC_ONLY_IF_UNUSED=0\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\n"
+            "BATTERY_SAVER_EXEMPT_APPS=\"\"\n"
+            "BATTERY_SAVER_ALWAYS_WHITELIST_APPS=\"com.google.android.dialer,com.google.android.apps.recorder\"\n"
+        )
+        r_sens = self.run_script("lock-sensors")
+        self.assertEqual(r_sens.returncode, 0, r_sens.stderr)
+        sc = self.state_dir / "sensor_changes"
+        self.assertNotIn("microphone:1", sc.read_text(encoding="utf-8") if sc.exists() else "")
+
+        self.calls_log.unlink(missing_ok=True)
+        r_lock = self.run_script("lock")
+        self.assertEqual(r_lock.returncode, 0, r_lock.stderr)
+        calls = self.read_calls()
+        # BT and Battery Saver MUST act (because @fg did not match background FGS)
+        self.assertIn("svc bluetooth disable", calls)
+        self.assertIn("cmd power set-mode 1", calls)
+        # Always-whitelist MUST be invoked
+        self.assertIn("cmd deviceidle whitelist +com.google.android.dialer", calls)
+        self.assertIn("cmd deviceidle whitelist +com.google.android.apps.recorder", calls)
+        # Location and Airplane MUST be skipped (because @run matched Fog of World FGS)
+        self.assertNotIn("location_mode 0", calls)
+        self.assertNotIn("airplane-mode enable", calls)
+
+        # 2) Sleep as Android in foreground -> @fg skips BT and Battery Saver too
+        (self.state_dir / "dumpsys_bt").write_text("  state: ON\n", encoding="utf-8")
+        (self.state_dir / "dumpsys_power_bs").write_text(
+            "Battery saver state machine:\n  Enabled=false\n", encoding="utf-8"
+        )
+        (self.state_dir / "dumpsys_power").write_text(
+            (self.state_dir / "dumpsys_power_base").read_text(encoding="utf-8")
+            + (self.state_dir / "dumpsys_power_bs").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (self.state_dir / "dumpsys_activity").write_text(
+            "topResumedActivity=ActivityRecord{123 u0 com.urbandroid.sleep/.Main t1}\n",
+            encoding="utf-8",
+        )
+        self.pf_state_path.unlink(missing_ok=True)
+        self.calls_log.unlink(missing_ok=True)
+        r_lock2 = self.run_script("lock")
+        self.assertEqual(r_lock2.returncode, 0, r_lock2.stderr)
+        calls2 = self.read_calls()
+        self.assertNotIn("svc bluetooth disable", calls2)
+        self.assertNotIn("cmd power set-mode 1", calls2)
+
+    def test_32_locked_screen_fg_fallback_and_bs_location_mode(self):
+        # 1) Android 17 locked screen drops mResumedActivity/topResumedActivity,
+        #    leaving mFocusedApp / topDisplayFocusedRootTask / mLastPausedActivity.
+        #    Fog of World @fg:bs_wl and @run:location+airplane must still match,
+        #    temporarily whitelist Fog of World, and set location_mode=0 in battery_saver_constants.
+        (self.state_dir / "dumpsys_activity").write_text(
+            "  * Task{9c27332 #28360 type=standard A=10336:com.ollix.fogofworld U=0 visible=true visibleRequested=false}\n"
+            "    mLastPausedActivity: ActivityRecord{17825597 u0 com.ollix.fogofworld/.MainActivity t28360}\n"
+            "  topDisplayFocusedRootTask=Task{9c27332 #28360 type=standard A=10336:com.ollix.fogofworld}\n"
+            "  mFocusedApp=ActivityRecord{17825597 u0 com.ollix.fogofworld/.MainActivity t28360}\n",
+            encoding="utf-8",
+        )
+        (self.state_dir / "dumpsys_deviceidle_wl").write_text("", encoding="utf-8")
+        (self.state_dir / "dumpsys_activity_services").write_text("", encoding="utf-8")
+        (self.state_dir / "setting_global_battery_saver_constants").write_text(
+            "force_all_apps_standby=true,location_mode=3,enable_quick_doze=true\n",
+            encoding="utf-8",
+        )
+        self.write_conf(
+            "ACTION_MODE=shell\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\n"
+            "BATTERY_SAVER_DISABLE_ON_UNLOCK=1\n"
+            "BATTERY_SAVER_PAUSE_ALL_APPS=1\n"
+            "BATTERY_SAVER_EXEMPT_APPS=\"\"\n"
+            "BATTERY_SAVER_ALWAYS_WHITELIST_APPS=\"\"\n"
+            "LOCATION_DISABLE_ON_LOCK=1\n"
+            "APP_FEATURE_EXEMPTIONS=\"com.ollix.fogofworld@fg:bs_wl,com.ollix.fogofworld@run:location+airplane\"\n"
+            "WIFI_DISABLE_ON_LOCK=0\nBT_DISABLE_ON_LOCK=0\nNFC_DISABLE_ON_LOCK=0\nCAMERA_DISABLE_ON_LOCK=0\nMIC_DISABLE_ON_LOCK=0\n"
+        )
+        self.calls_log.unlink(missing_ok=True)
+        rl = self.run_script("lock")
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        calls = self.read_calls()
+        self.assertIn("cmd deviceidle whitelist +com.ollix.fogofworld", calls)
+        self.assertIn("location_mode=0", (self.state_dir / "setting_global_battery_saver_constants").read_text(encoding="utf-8"))
+        self.assertNotIn("location_mode 0", calls)  # secure location_mode must NOT be disabled
+
+        # 2) Unlock removes temporary whitelist and restores original battery_saver_constants (location_mode=3)
+        self.calls_log.unlink(missing_ok=True)
+        ru = self.run_script("unlock")
+        self.assertEqual(ru.returncode, 0, ru.stderr)
+        ucalls = self.read_calls()
+        self.assertIn("cmd deviceidle whitelist -com.ollix.fogofworld", ucalls)
+        restored = (self.state_dir / "setting_global_battery_saver_constants").read_text(encoding="utf-8")
+        self.assertIn("location_mode=3", restored)
+
+        # 3) topDisplayFocusedRootTask-only fallback (no mFocusedApp, no mResumedActivity)
+        (self.state_dir / "dumpsys_activity").write_text(
+            "  topDisplayFocusedRootTask=Task{9c27332 #28360 type=standard A=10336:com.ollix.fogofworld minWidth=945}\n",
+            encoding="utf-8",
+        )
+        self.calls_log.unlink(missing_ok=True)
+        rl2 = self.run_script("lock")
+        self.assertEqual(rl2.returncode, 0, rl2.stderr)
+        self.assertIn("cmd deviceidle whitelist +com.ollix.fogofworld", self.read_calls())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

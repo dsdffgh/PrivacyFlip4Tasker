@@ -37,9 +37,24 @@ MAX_LOG_LINES=300
 # Only restore features on unlock if PrivacyFlip4Tasker actually switched them on lock (1 = yes, 0 = no)
 RESTORE_ONLY_IF_BY_APP=1
 
-# Comma-separated foreground app package names that skip all lock actions
+# Comma-separated foreground app package names that skip ALL lock actions
 # Example: "com.google.android.apps.maps,com.urbandroid.sleep"
-EXEMPT_APPS="com.urbandroid.sleep,com.catalinagroup.callrecorder,com.google.android.apps.recorder"
+EXEMPT_APPS=""
+
+# Per-app, per-feature exemptions (format: pkg[@fg|@run]:feat1+feat2,pkg2:feat3)
+# Supported scope suffixes:
+#   @fg  - match ONLY when the app is in foreground
+#   @run - match when the app is in foreground OR running an active foreground service (isForeground=true)
+#   (omitted) - follows APP_FEATURE_EXEMPT_INCLUDE_FGS
+# Supported features: wifi, bt, data, location, nfc, camera, mic, airplane, battery_saver, bs_wl, all
+#   bs_wl         - keep Battery Saver ON globally, but temporarily whitelist ONLY this app from Battery Saver/Doze
+#                   while locked (and remove it from the temporary whitelist on unlock).
+#   battery_saver - skip turning ON global Battery Saver when this app matches.
+# Unlike EXEMPT_APPS (which skips everything), this keeps other privacy switches active while protecting
+# only the specific features each app needs.
+APP_FEATURE_EXEMPTIONS="com.urbandroid.sleep@run:bt+mic,com.urbandroid.sleep@fg:bs_wl,com.garmin.android.apps.connectmobile@fg:bt,com.spotify.music@fg:bs_wl,com.ollix.fogofworld@fg:bs_wl,com.ollix.fogofworld@run:location+airplane,com.google.android.dialer@run:mic,com.catalinagroup.callrecorder@run:mic,com.catalinagroup.callrecorder.helper@run:mic,com.google.android.apps.recorder@run:mic"
+# Include active foreground services (isForeground=true) when a rule omits @fg/@run (1 = yes, 0 = foreground only)
+APP_FEATURE_EXEMPT_INCLUDE_FGS=1
 
 # Comma-separated Wi-Fi SSIDs that should NOT be disabled on lock
 # Useful to keep Home/Work Wi-Fi connected so other Tasker profiles do not misfire
@@ -98,8 +113,12 @@ BATTERY_SAVER_DISABLE_ON_UNLOCK=1
 BATTERY_SAVER_ONLY_IF_BY_APP=1
 # Comma-separated packages that must not be paused/throttled by Battery Saver when actively running
 # (foreground or active foreground service, e.g. Fog of World GPS track recording)
-BATTERY_SAVER_EXEMPT_APPS="com.ollix.fogofworld"
+BATTERY_SAVER_EXEMPT_APPS=""
+# Comma-separated packages always exempted from Battery Saver / Doze via `cmd deviceidle whitelist +<pkg>`
+BATTERY_SAVER_ALWAYS_WHITELIST_APPS="com.google.android.dialer,com.catalinagroup.callrecorder,com.catalinagroup.callrecorder.helper,com.google.android.apps.recorder"
 # Whether Battery Saver should pause/standby all non-whitelisted background apps on lock
 # (1 = pause background apps: force_all_apps_standby=true; 0 = do not pause background apps: force_all_apps_standby=false,force_background_check=false,enable_firewall=false)
 # Existing OEM keys in global battery_saver_constants are preserved and restored on unlock.
 BATTERY_SAVER_PAUSE_ALL_APPS=1
+# Skip enabling Battery Saver while charging (1 = skip while charging, 0 = still try while charging)
+BATTERY_SAVER_SKIP_WHEN_CHARGING=1

@@ -38,6 +38,8 @@ RESTORE_ONLY_IF_BY_APP=1
 SCREEN_LOCK_IMMEDIATE_COMPAT=1
 LOCK_TRIGGER_MODE="auto"
 EXEMPT_APPS=""
+APP_FEATURE_EXEMPTIONS=""
+APP_FEATURE_EXEMPT_INCLUDE_FGS=1
 WIFI_EXEMPT_SSIDS=""
 
 WIFI_DISABLE_ON_LOCK=1
@@ -82,7 +84,9 @@ BATTERY_SAVER_ENABLE_ON_LOCK=1
 BATTERY_SAVER_DISABLE_ON_UNLOCK=1
 BATTERY_SAVER_ONLY_IF_BY_APP=1
 BATTERY_SAVER_EXEMPT_APPS="com.ollix.fogofworld"
+BATTERY_SAVER_ALWAYS_WHITELIST_APPS=""
 BATTERY_SAVER_PAUSE_ALL_APPS=1
+BATTERY_SAVER_SKIP_WHEN_CHARGING=1
 
 # Ownership state flags (1 = changed by PrivacyFlip4Tasker on lock)
 BY_APP_WIFI=0
@@ -96,6 +100,7 @@ BY_APP_AIRPLANE=0
 BY_APP_BATTERY_SAVER=0
 BY_APP_BS_CONSTANTS=0
 ORIG_BS_CONSTANTS=""
+TEMP_BS_WHITELIST_ADDED=""
 REBLOCK_RUNS=0
 STATE_BOOT_ID=""
 STATE_LOCK_GEN=""
@@ -289,6 +294,8 @@ _assign_kv() {
             SCREEN_LOCK_IMMEDIATE_COMPAT) SCREEN_LOCK_IMMEDIATE_COMPAT="$_v" ;;
             LOCK_TRIGGER_MODE) LOCK_TRIGGER_MODE="$_v" ;;
             EXEMPT_APPS) EXEMPT_APPS="$_v" ;;
+            APP_FEATURE_EXEMPTIONS) APP_FEATURE_EXEMPTIONS="$_v" ;;
+            APP_FEATURE_EXEMPT_INCLUDE_FGS) APP_FEATURE_EXEMPT_INCLUDE_FGS="$_v" ;;
             WIFI_EXEMPT_SSIDS) WIFI_EXEMPT_SSIDS="$_v" ;;
             WIFI_DISABLE_ON_LOCK) WIFI_DISABLE_ON_LOCK="$_v" ;;
             WIFI_ENABLE_ON_UNLOCK) WIFI_ENABLE_ON_UNLOCK="$_v" ;;
@@ -324,7 +331,9 @@ _assign_kv() {
             BATTERY_SAVER_DISABLE_ON_UNLOCK) BATTERY_SAVER_DISABLE_ON_UNLOCK="$_v" ;;
             BATTERY_SAVER_ONLY_IF_BY_APP) BATTERY_SAVER_ONLY_IF_BY_APP="$_v" ;;
             BATTERY_SAVER_EXEMPT_APPS) BATTERY_SAVER_EXEMPT_APPS="$_v" ;;
+            BATTERY_SAVER_ALWAYS_WHITELIST_APPS) BATTERY_SAVER_ALWAYS_WHITELIST_APPS="$_v" ;;
             BATTERY_SAVER_PAUSE_ALL_APPS) BATTERY_SAVER_PAUSE_ALL_APPS="$_v" ;;
+            BATTERY_SAVER_SKIP_WHEN_CHARGING) BATTERY_SAVER_SKIP_WHEN_CHARGING="$_v" ;;
         esac
     elif [ "$_scope" = "state" ]; then
         case "$_k" in
@@ -339,6 +348,7 @@ _assign_kv() {
             BY_APP_BATTERY_SAVER) BY_APP_BATTERY_SAVER="$_v" ;;
             BY_APP_BS_CONSTANTS) BY_APP_BS_CONSTANTS="$_v" ;;
             ORIG_BS_CONSTANTS) ORIG_BS_CONSTANTS="$_v" ;;
+            TEMP_BS_WHITELIST_ADDED) TEMP_BS_WHITELIST_ADDED="$_v" ;;
             REBLOCK_RUNS) REBLOCK_RUNS="$_v" ;;
             STATE_BOOT_ID) STATE_BOOT_ID="$_v" ;;
             STATE_LOCK_GEN) STATE_LOCK_GEN="$_v" ;;
@@ -495,6 +505,27 @@ get_boot_id() {
 
 load_state() {
     _load_kv_file "$PF_STATE" "state"
+    _cur_boot=$(get_boot_id)
+    if [ -n "$_cur_boot" ] && [ -n "$STATE_BOOT_ID" ] && [ "$_cur_boot" != "$STATE_BOOT_ID" ]; then
+        log_msg "INFO" "boot_id changed ($STATE_BOOT_ID -> $_cur_boot); cleared stale ownership state"
+        BY_APP_WIFI=0
+        BY_APP_BT=0
+        BY_APP_DATA=0
+        BY_APP_LOCATION=0
+        BY_APP_NFC=0
+        BY_APP_CAMERA=0
+        BY_APP_MIC=0
+        BY_APP_AIRPLANE=0
+        BY_APP_BATTERY_SAVER=0
+        BY_APP_BS_CONSTANTS=0
+        ORIG_BS_CONSTANTS=""
+        TEMP_BS_WHITELIST_ADDED=""
+        REBLOCK_RUNS=0
+        STATE_LOCK_GEN=""
+        STATE_BOOT_ID="$_cur_boot"
+        clear_pending
+        save_state
+    fi
 }
 
 effective_action_mode() {
@@ -600,6 +631,7 @@ BY_APP_AIRPLANE=$BY_APP_AIRPLANE
 BY_APP_BATTERY_SAVER=$BY_APP_BATTERY_SAVER
 BY_APP_BS_CONSTANTS=$BY_APP_BS_CONSTANTS
 ORIG_BS_CONSTANTS=$ORIG_BS_CONSTANTS
+TEMP_BS_WHITELIST_ADDED=$TEMP_BS_WHITELIST_ADDED
 REBLOCK_RUNS=$REBLOCK_RUNS
 STATE_BOOT_ID=$STATE_BOOT_ID
 STATE_LOCK_GEN=$STATE_LOCK_GEN
@@ -1286,6 +1318,131 @@ check_charging() {
         echo "unknown"
         return 0
     fi
+    _mp=$(grep -m1 'mIsPowered=' "$_f" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    case "$_mp" in
+        *mIsPowered=true*|*mispowered=true*) echo "active" ;;
+        *mIsPowered=false*|*mispowered=false*) echo "inactive" ;;
+        *) echo "unknown" ;;
+    esac
+}
+
+is_charging() {
+    [ "$(check_charging)" = "active" ]
+}
+
+# Returns 0 if given package has an active foreground service (isForeground=true).
+is_pkg_running_fgs() {
+    _fgs_pkg="$1"
+    [ -z "$_fgs_pkg" ] && return 1
+    _sf=$(cached_dumpsys activity services)
+    [ -s "$_sf" ] || return 1
+    awk -v target="$_fgs_pkg" '
+        /ServiceRecord\{/ {
+            in_target = (index($0, " " target "/") > 0)
+            next
+        }
+        /^  \* / {
+            in_target = 0
+            next
+        }
+        in_target && /isForeground=true/ {
+            found = 1
+            exit
+        }
+        END { if (found == 0) exit 1 }
+    ' "$_sf" 2>/dev/null
+}
+
+_normalize_feature_name() {
+    _raw_f=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    case "$_raw_f" in
+        wifi) echo "wifi" ;;
+        bt|bluetooth) echo "bt" ;;
+        data|mobile_data) echo "data" ;;
+        location|loc) echo "location" ;;
+        nfc) echo "nfc" ;;
+        camera|cam) echo "camera" ;;
+        mic|microphone) echo "mic" ;;
+        airplane|airplane_mode) echo "airplane" ;;
+        battery_saver|bs) echo "battery_saver" ;;
+        bs_wl|bs_whitelist|battery_saver_whitelist) echo "bs_wl" ;;
+        all) echo "all" ;;
+        *) echo "" ;;
+    esac
+}
+
+# Returns 0 if <feature_key> is exempted by APP_FEATURE_EXEMPTIONS rules (pkg:feat1+feat2,...).
+is_feature_exempt_by_app() {
+    _target_feat=$(_normalize_feature_name "$1")
+    [ -z "$_target_feat" ] && return 1
+    [ -z "$APP_FEATURE_EXEMPTIONS" ] && return 1
+    _fg_pkg=$(get_foreground_pkg || true)
+    _old_ifs="$IFS"
+    set -f
+    IFS=','
+    for _rule in $APP_FEATURE_EXEMPTIONS; do
+        _rule="${_rule#"${_rule%%[![:space:]]*}"}"
+        _rule="${_rule%"${_rule##*[![:space:]]}"}"
+        case "$_rule" in
+            *:*)
+                _rpkg="${_rule%%:*}"
+                _rfeats="${_rule#*:}"
+                _rpkg="${_rpkg#"${_rpkg%%[![:space:]]*}"}"
+                _rpkg="${_rpkg%"${_rpkg##*[![:space:]]}"}"
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        _rscope="default"
+        case "$_rpkg" in
+            *@fg)
+                _rscope="fg"
+                _rpkg="${_rpkg%@fg}"
+                ;;
+            *@run)
+                _rscope="run"
+                _rpkg="${_rpkg%@run}"
+                ;;
+        esac
+        [ -z "$_rpkg" ] && continue
+        [ -z "$_rfeats" ] && continue
+        _feat_matched=0
+        _old_ifs2="$IFS"
+        IFS='+'
+        for _rf in $_rfeats; do
+            _rf="${_rf#"${_rf%%[![:space:]]*}"}"
+            _rf="${_rf%"${_rf##*[![:space:]]}"}"
+            _nfeat=$(_normalize_feature_name "$_rf")
+            if [ "$_nfeat" = "all" ] || [ "$_nfeat" = "$_target_feat" ]; then
+                _feat_matched=1
+                break
+            fi
+        done
+        IFS="$_old_ifs2"
+        if [ "$_feat_matched" = "1" ]; then
+            if [ -n "$_fg_pkg" ] && [ "$_fg_pkg" = "$_rpkg" ]; then
+                IFS="$_old_ifs"
+                set +f
+                log_msg "INFO" "$_target_feat skipped (app feature exemption foreground: $_rpkg)"
+                return 0
+            fi
+            _check_fgs=0
+            if [ "$_rscope" = "run" ]; then
+                _check_fgs=1
+            elif [ "$_rscope" = "default" ] && [ "$APP_FEATURE_EXEMPT_INCLUDE_FGS" = "1" ]; then
+                _check_fgs=1
+            fi
+            if [ "$_check_fgs" = "1" ] && is_pkg_running_fgs "$_rpkg"; then
+                IFS="$_old_ifs"
+                set +f
+                log_msg "INFO" "$_target_feat skipped (app feature exemption foreground service: $_rpkg)"
+                return 0
+            fi
+        fi
+    done
+    IFS="$_old_ifs"
+    set +f
     return 1
 }
 
@@ -1357,7 +1514,141 @@ merge_bs_constants() {
     '
 }
 
+ensure_bs_always_whitelist() {
+    [ -z "$BATTERY_SAVER_ALWAYS_WHITELIST_APPS" ] && return 0
+    _wl_added=""
+    _old_ifs="$IFS"
+    set -f
+    IFS=','
+    for _wpkg in $BATTERY_SAVER_ALWAYS_WHITELIST_APPS; do
+        _wpkg="${_wpkg#"${_wpkg%%[![:space:]]*}"}"
+        _wpkg="${_wpkg%"${_wpkg##*[![:space:]]}"}"
+        [ -z "$_wpkg" ] && continue
+        run_priv cmd deviceidle whitelist "+$_wpkg" >/dev/null 2>&1 || true
+        if [ -z "$_wl_added" ]; then
+            _wl_added="$_wpkg"
+        else
+            _wl_added="$_wl_added,$_wpkg"
+        fi
+    done
+    IFS="$_old_ifs"
+    set +f
+    [ -n "$_wl_added" ] && log_msg "INFO" "Ensured Battery Saver always-whitelist: $_wl_added"
+    return 0
+}
+
+apply_temp_bs_whitelist() {
+    [ -z "$APP_FEATURE_EXEMPTIONS" ] && return 0
+    _cur_wl=$(dumpsys deviceidle whitelist 2>/dev/null || true)
+    _fg_pkg=$(get_foreground_pkg || true)
+    _old_ifs="$IFS"
+    set -f
+    IFS=','
+    for _rule in $APP_FEATURE_EXEMPTIONS; do
+        _rule="${_rule#"${_rule%%[![:space:]]*}"}"
+        _rule="${_rule%"${_rule##*[![:space:]]}"}"
+        case "$_rule" in
+            *:*)
+                _rpkg="${_rule%%:*}"
+                _rfeats="${_rule#*:}"
+                _rpkg="${_rpkg#"${_rpkg%%[![:space:]]*}"}"
+                _rpkg="${_rpkg%"${_rpkg##*[![:space:]]}"}"
+                ;;
+            *) continue ;;
+        esac
+        _rscope="default"
+        case "$_rpkg" in
+            *@fg) _rscope="fg"; _rpkg="${_rpkg%@fg}" ;;
+            *@run) _rscope="run"; _rpkg="${_rpkg%@run}" ;;
+        esac
+        [ -z "$_rpkg" ] && continue
+        [ -z "$_rfeats" ] && continue
+        _has_bswl=0
+        _old_ifs2="$IFS"
+        IFS='+'
+        for _rf in $_rfeats; do
+            _rf="${_rf#"${_rf%%[![:space:]]*}"}"
+            _rf="${_rf%"${_rf##*[![:space:]]}"}"
+            _nfeat=$(_normalize_feature_name "$_rf")
+            if [ "$_nfeat" = "bs_wl" ]; then
+                _has_bswl=1
+                break
+            fi
+        done
+        IFS="$_old_ifs2"
+        [ "$_has_bswl" = "1" ] || continue
+        _matched=0
+        if [ -n "$_fg_pkg" ] && [ "$_fg_pkg" = "$_rpkg" ]; then
+            _matched=1
+        else
+            _check_fgs=0
+            if [ "$_rscope" = "run" ]; then
+                _check_fgs=1
+            elif [ "$_rscope" = "default" ] && [ "$APP_FEATURE_EXEMPT_INCLUDE_FGS" = "1" ]; then
+                _check_fgs=1
+            fi
+            if [ "$_check_fgs" = "1" ] && is_pkg_running_fgs "$_rpkg"; then
+                _matched=1
+            fi
+        fi
+        [ "$_matched" = "1" ] || continue
+        if echo "$_cur_wl" | grep -q ",${_rpkg},"; then
+            continue
+        fi
+        if csv_contains "$BATTERY_SAVER_ALWAYS_WHITELIST_APPS" "$_rpkg"; then
+            continue
+        fi
+        if csv_contains "$TEMP_BS_WHITELIST_ADDED" "$_rpkg"; then
+            continue
+        fi
+        run_priv cmd deviceidle whitelist "+$_rpkg" >/dev/null 2>&1 || true
+        if [ -z "$TEMP_BS_WHITELIST_ADDED" ]; then
+            TEMP_BS_WHITELIST_ADDED="$_rpkg"
+        else
+            TEMP_BS_WHITELIST_ADDED="${TEMP_BS_WHITELIST_ADDED},${_rpkg}"
+        fi
+        log_msg "INFO" "Temporarily whitelisted $_rpkg from Battery Saver"
+    done
+    IFS="$_old_ifs"
+    set +f
+    return 0
+}
+
+restore_temp_bs_whitelist() {
+    [ -z "$TEMP_BS_WHITELIST_ADDED" ] && return 0
+    _old_ifs="$IFS"
+    set -f
+    IFS=','
+    for _wpkg in $TEMP_BS_WHITELIST_ADDED; do
+        _wpkg="${_wpkg#"${_wpkg%%[![:space:]]*}"}"
+        _wpkg="${_wpkg%"${_wpkg##*[![:space:]]}"}"
+        [ -z "$_wpkg" ] && continue
+        run_priv cmd deviceidle whitelist "-$_wpkg" >/dev/null 2>&1 || true
+        log_msg "INFO" "Removed temporary Battery Saver whitelist: $_wpkg"
+    done
+    IFS="$_old_ifs"
+    set +f
+    TEMP_BS_WHITELIST_ADDED=""
+    return 0
+}
+
+is_flipendo_aggressive() {
+    command -v content >/dev/null 2>&1 || return 1
+    _fres=$(content call --uri content://com.google.android.flipendo.api --method get_flipendo_state 2>/dev/null || true)
+    case "$_fres" in
+        *is_flipendo_aggressive=true*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 apply_bs_pause_policy() {
+    ensure_bs_always_whitelist || true
+    apply_temp_bs_whitelist || true
+    if is_flipendo_aggressive; then
+        if [ -n "$BATTERY_SAVER_ALWAYS_WHITELIST_APPS" ] || [ -n "$TEMP_BS_WHITELIST_ADDED" ]; then
+            log_msg "WARN" "Pixel Extreme Battery Saver (Flipendo) is active: it suspends apps independently of deviceidle whitelist and cannot be overridden by shell/Shizuku. Add exempt apps to Extreme Battery Saver Essential apps or switch to Standard Battery Saver."
+        fi
+    fi
     _cur=$(settings get global battery_saver_constants 2>/dev/null | tr -d '\r')
     if [ "$BY_APP_BS_CONSTANTS" != "1" ]; then
         if [ -z "$_cur" ] || [ "$_cur" = "null" ]; then
@@ -1371,6 +1662,10 @@ apply_bs_pause_policy() {
     else
         _ovr="force_all_apps_standby=true,force_background_check=true"
     fi
+    if is_feature_exempt_by_app "location"; then
+        _ovr="${_ovr},location_mode=0"
+        log_msg "INFO" "Setting battery_saver_constants location_mode=0 to preserve GPS for exempt app"
+    fi
     _merged=$(merge_bs_constants "$_cur" "$_ovr")
     if run_priv settings put global battery_saver_constants "$_merged" >/dev/null 2>&1; then
         BY_APP_BS_CONSTANTS=1
@@ -1382,6 +1677,7 @@ apply_bs_pause_policy() {
 }
 
 restore_bs_pause_policy() {
+    restore_temp_bs_whitelist || true
     [ "$BY_APP_BS_CONSTANTS" = "1" ] || return 0
     if [ -z "$ORIG_BS_CONSTANTS" ] || [ "$ORIG_BS_CONSTANTS" = "__NULL__" ]; then
         run_priv settings delete global battery_saver_constants >/dev/null 2>&1 || true
@@ -1556,12 +1852,22 @@ cmd_lock_sensors() {
     fi
 
     if [ "$CAMERA_DISABLE_ON_LOCK" = "1" ]; then
-        _cam=$(get_sensor_state 2)
-        if [ "$_cam" = "enabled" ]; then
-            set_sensor camera disable
-            if verify_state "get_sensor_state 2" "disabled" 2 0.2 "sensor_privacy"; then
-                BY_APP_CAMERA=1
-                log_msg "INFO" "Camera disabled on lock"
+        if is_feature_exempt_by_app "camera"; then
+            :
+        else
+            _cam=$(get_sensor_state 2)
+            if [ "$_cam" = "enabled" ]; then
+                set_sensor camera disable
+                if verify_state "get_sensor_state 2" "disabled" 2 0.2 "sensor_privacy"; then
+                    BY_APP_CAMERA=1
+                    log_msg "INFO" "Camera disabled on lock"
+                else
+                    if [ "$SCREEN_LOCK_IMMEDIATE_COMPAT" = "1" ]; then
+                        log_msg "WARN" "Camera did not read back as disabled (Android may block sensor_privacy under immediate keyguard lock; radios/services will continue); ownership not claimed"
+                    else
+                        log_msg "WARN" "Camera did not read back as disabled; ownership not claimed"
+                    fi
+                fi
             else
                 log_msg "INFO" "Camera skipped (state=$_cam)"
             fi
@@ -1574,8 +1880,10 @@ cmd_lock_sensors() {
     fi
 
     if [ "$MIC_DISABLE_ON_LOCK" = "1" ]; then
-        if [ "$MIC_ONLY_IF_UNUSED" = "1" ] && is_mic_in_use; then
-            log_msg "INFO" "Microphone in use (call or active recording) - skipping disable"
+        if is_feature_exempt_by_app "mic"; then
+            :
+        elif [ "$MIC_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_mic_in_use "Microphone"; then
+            :
         else
             _mic=$(get_sensor_state 1)
             if [ "$_mic" = "enabled" ]; then
@@ -1646,6 +1954,8 @@ cmd_lock() {
     if [ "$WIFI_DISABLE_ON_LOCK" = "1" ]; then
         if [ "$_hotspot" = "1" ]; then
             log_msg "INFO" "Wi-Fi skipped (hotspot active)"
+        elif is_feature_exempt_by_app "wifi"; then
+            :
         elif is_wifi_ssid_exempt; then
             _ssid=$(get_wifi_ssid)
             log_msg "INFO" "Wi-Fi skipped (exempt SSID: $_ssid)"
@@ -1671,8 +1981,10 @@ cmd_lock() {
 
     # Bluetooth
     if [ "$BT_DISABLE_ON_LOCK" = "1" ]; then
-        if [ "$BT_ONLY_IF_UNUSED" = "1" ] && is_bt_connected; then
-            log_msg "INFO" "Bluetooth skipped (device connected)"
+        if is_feature_exempt_by_app "bt"; then
+            :
+        elif [ "$BT_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_bt_connected "Bluetooth"; then
+            :
         else
             _bs=$(get_bt_state)
             if [ "$_bs" = "enabled" ]; then
@@ -1695,8 +2007,10 @@ cmd_lock() {
     if [ "$DATA_DISABLE_ON_LOCK" = "1" ]; then
         if [ "$_hotspot" = "1" ]; then
             log_msg "INFO" "Mobile Data skipped (hotspot active)"
-        elif [ "$DATA_ONLY_IF_UNUSED" = "1" ] && is_media_playing; then
-            log_msg "INFO" "Mobile Data skipped (media playing)"
+        elif is_feature_exempt_by_app "data"; then
+            :
+        elif [ "$DATA_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_media_playing "Mobile Data (media)"; then
+            :
         else
             _ds=$(get_data_state)
             if [ "$_ds" = "enabled" ]; then
@@ -1717,8 +2031,10 @@ cmd_lock() {
 
     # Location
     if [ "$LOCATION_DISABLE_ON_LOCK" = "1" ]; then
-        if [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && is_location_in_use; then
-            log_msg "INFO" "Location skipped (in use)"
+        if is_feature_exempt_by_app "location"; then
+            :
+        elif [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_location_in_use "Location"; then
+            :
         else
             _ls=$(get_location_state)
             if [ "$_ls" = "enabled" ]; then
@@ -1739,12 +2055,18 @@ cmd_lock() {
 
     # NFC
     if [ "$NFC_DISABLE_ON_LOCK" = "1" ]; then
-        _ns=$(get_nfc_state)
-        if [ "$_ns" = "enabled" ]; then
-            set_nfc disable
-            if verify_state "get_nfc_state" "disabled" 4 0.4 "nfc"; then
-                BY_APP_NFC=1
-                log_msg "INFO" "NFC disabled on lock"
+        if is_feature_exempt_by_app "nfc"; then
+            :
+        else
+            _ns=$(get_nfc_state)
+            if [ "$_ns" = "enabled" ]; then
+                set_nfc disable
+                if verify_state "get_nfc_state" "disabled" 4 0.4 "nfc"; then
+                    BY_APP_NFC=1
+                    log_msg "INFO" "NFC disabled on lock"
+                else
+                    log_msg "WARN" "NFC did not read back as disabled; ownership not claimed"
+                fi
             else
                 log_msg "INFO" "NFC skipped (state=$_ns)"
             fi
@@ -1757,6 +2079,8 @@ cmd_lock() {
     if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ]; then
         if [ "$_hotspot" = "1" ]; then
             log_msg "INFO" "Airplane Mode skipped (hotspot active)"
+        elif is_feature_exempt_by_app "airplane"; then
+            :
         else
             _as=$(get_airplane_state)
             if [ "$_as" = "disabled" ]; then
@@ -1777,8 +2101,10 @@ cmd_lock() {
 
     # Battery Saver
     if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ]; then
-        if is_charging; then
-            log_msg "INFO" "Battery Saver skipped (device is charging)"
+        if is_feature_exempt_by_app "battery_saver"; then
+            :
+        elif [ "$BATTERY_SAVER_SKIP_WHEN_CHARGING" = "1" ] && _should_skip_by_usage check_charging "Battery Saver (charging)"; then
+            :
         elif is_bs_exempt_app_running; then
             log_msg "INFO" "Battery Saver skipped (exempt app running)"
         else
@@ -1822,6 +2148,7 @@ has_any_owned_feature() {
     [ "$BY_APP_AIRPLANE" = "1" ] && return 0
     [ "$BY_APP_BATTERY_SAVER" = "1" ] && return 0
     [ "${BY_APP_BS_CONSTANTS:-0}" = "1" ] && return 0
+    [ -n "${TEMP_BS_WHITELIST_ADDED:-}" ] && return 0
     return 1
 }
 
@@ -1938,6 +2265,8 @@ cmd_unlock() {
     fi
     if [ "$BY_APP_BS_CONSTANTS" = "1" ] && [ "$(get_battery_saver_state)" = "disabled" ]; then
         restore_bs_pause_policy
+    elif [ -n "$TEMP_BS_WHITELIST_ADDED" ]; then
+        restore_temp_bs_whitelist
     fi
 
     # Regular radios & services
@@ -2092,9 +2421,9 @@ cmd_reblock() {
     # Re-disable only features currently owned by PrivacyFlip4Tasker (BY_APP_*=1).
     # Camera and microphone are intentionally skipped: Android refuses sensor privacy toggles while locked.
     if [ "$WIFI_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_WIFI" = "1" ]; then
-        if [ "$_hotspot" != "1" ] && ! is_wifi_ssid_exempt; then
-            if [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && is_wifi_connected; then
-                log_msg "INFO" "reblock Wi-Fi skipped (connected)"
+        if [ "$_hotspot" != "1" ] && ! is_wifi_ssid_exempt && ! is_feature_exempt_by_app "wifi"; then
+            if [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_wifi_connected "reblock Wi-Fi"; then
+                :
             elif [ "$(get_wifi_state)" = "enabled" ]; then
                 set_wifi disable
                 if verify_state "get_wifi_state" "disabled" 3 0.3 "wifi"; then
@@ -2108,8 +2437,10 @@ cmd_reblock() {
     _lock_abort_if_stale && return 0
 
     if [ "$BT_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BT" = "1" ]; then
-        if [ "$BT_ONLY_IF_UNUSED" = "1" ] && is_bt_connected; then
-            log_msg "INFO" "reblock Bluetooth skipped (connected)"
+        if is_feature_exempt_by_app "bt"; then
+            :
+        elif [ "$BT_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_bt_connected "reblock Bluetooth"; then
+            :
         elif [ "$(get_bt_state)" = "enabled" ]; then
             set_bt disable
             if verify_state "get_bt_state" "disabled" 3 0.3 "bluetooth_manager"; then
@@ -2122,9 +2453,9 @@ cmd_reblock() {
     _lock_abort_if_stale && return 0
 
     if [ "$DATA_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_DATA" = "1" ]; then
-        if [ "$_hotspot" != "1" ]; then
-            if [ "$DATA_ONLY_IF_UNUSED" = "1" ] && is_media_playing; then
-                log_msg "INFO" "reblock Mobile Data skipped (media playing)"
+        if [ "$_hotspot" != "1" ] && ! is_feature_exempt_by_app "data"; then
+            if [ "$DATA_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_media_playing "reblock Mobile Data (media)"; then
+                :
             elif [ "$(get_data_state)" = "enabled" ]; then
                 set_data disable
                 if verify_state "get_data_state" "disabled" 3 0.3 "telephony.registry"; then
@@ -2138,8 +2469,10 @@ cmd_reblock() {
     _lock_abort_if_stale && return 0
 
     if [ "$LOCATION_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_LOCATION" = "1" ]; then
-        if [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && is_location_in_use; then
-            log_msg "INFO" "reblock Location skipped (in use)"
+        if is_feature_exempt_by_app "location"; then
+            :
+        elif [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_location_in_use "reblock Location"; then
+            :
         elif [ "$(get_location_state)" = "enabled" ]; then
             set_location disable
             if verify_state "get_location_state" "disabled" 2 0.2 ""; then
@@ -2152,7 +2485,7 @@ cmd_reblock() {
     _lock_abort_if_stale && return 0
 
     if [ "$NFC_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_NFC" = "1" ]; then
-        if [ "$(get_nfc_state)" = "enabled" ]; then
+        if ! is_feature_exempt_by_app "nfc" && [ "$(get_nfc_state)" = "enabled" ]; then
             set_nfc disable
             if verify_state "get_nfc_state" "disabled" 4 0.4 "nfc"; then
                 _acted=1
@@ -2164,7 +2497,7 @@ cmd_reblock() {
     _lock_abort_if_stale && return 0
 
     if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_AIRPLANE" = "1" ]; then
-        if [ "$_hotspot" != "1" ] && [ "$(get_airplane_state)" = "disabled" ]; then
+        if [ "$_hotspot" != "1" ] && ! is_feature_exempt_by_app "airplane" && [ "$(get_airplane_state)" = "disabled" ]; then
             set_airplane enable
             if verify_state "get_airplane_state" "enabled" 3 0.3 ""; then
                 _acted=1
@@ -2176,7 +2509,7 @@ cmd_reblock() {
     _lock_abort_if_stale && return 0
 
     if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BATTERY_SAVER" = "1" ]; then
-        if ! is_charging && ! is_bs_exempt_app_running && [ "$(get_battery_saver_state)" = "disabled" ]; then
+        if ! is_feature_exempt_by_app "battery_saver" && ! { [ "$BATTERY_SAVER_SKIP_WHEN_CHARGING" = "1" ] && _should_skip_by_usage check_charging "reblock Battery Saver (charging)"; } && ! is_bs_exempt_app_running && [ "$(get_battery_saver_state)" = "disabled" ]; then
             apply_bs_pause_policy || true
             set_battery_saver enable
             if verify_state "get_battery_saver_state" "enabled" 3 0.3 "power"; then
@@ -2243,33 +2576,33 @@ cmd_plan_lock() {
     is_hotspot_active && _hotspot=1
     _plan_items=""
 
-    if [ "$WIFI_DISABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ] && ! is_wifi_ssid_exempt; then
-        if ! { [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && is_wifi_connected; }; then
+    if [ "$WIFI_DISABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ] && ! is_feature_exempt_by_app "wifi" && ! is_wifi_ssid_exempt; then
+        if ! { [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_wifi_connected "plan-lock Wi-Fi"; }; then
             [ "$(get_wifi_state)" = "enabled" ] && _append_item "WIFI=disable"
         fi
     fi
-    if [ "$BT_DISABLE_ON_LOCK" = "1" ]; then
-        if ! { [ "$BT_ONLY_IF_UNUSED" = "1" ] && is_bt_connected; }; then
+    if [ "$BT_DISABLE_ON_LOCK" = "1" ] && ! is_feature_exempt_by_app "bt"; then
+        if ! { [ "$BT_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_bt_connected "plan-lock Bluetooth"; }; then
             [ "$(get_bt_state)" = "enabled" ] && _append_item "BT=disable"
         fi
     fi
-    if [ "$DATA_DISABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ]; then
-        if ! { [ "$DATA_ONLY_IF_UNUSED" = "1" ] && is_media_playing; }; then
+    if [ "$DATA_DISABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ] && ! is_feature_exempt_by_app "data"; then
+        if ! { [ "$DATA_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_media_playing "plan-lock Mobile Data (media)"; }; then
             [ "$(get_data_state)" = "enabled" ] && _append_item "DATA=disable"
         fi
     fi
-    if [ "$LOCATION_DISABLE_ON_LOCK" = "1" ]; then
-        if ! { [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && is_location_in_use; }; then
+    if [ "$LOCATION_DISABLE_ON_LOCK" = "1" ] && ! is_feature_exempt_by_app "location"; then
+        if ! { [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_location_in_use "plan-lock Location"; }; then
             [ "$(get_location_state)" = "enabled" ] && _append_item "LOCATION=disable"
         fi
     fi
-    if [ "$NFC_DISABLE_ON_LOCK" = "1" ]; then
+    if [ "$NFC_DISABLE_ON_LOCK" = "1" ] && ! is_feature_exempt_by_app "nfc"; then
         [ "$(get_nfc_state)" = "enabled" ] && _append_item "NFC=disable"
     fi
-    if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ]; then
+    if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ] && ! is_feature_exempt_by_app "airplane"; then
         [ "$(get_airplane_state)" = "disabled" ] && _append_item "AIRPLANE=enable"
     fi
-    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && ! is_charging && ! is_bs_exempt_app_running; then
+    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && ! is_feature_exempt_by_app "battery_saver" && ! { [ "$BATTERY_SAVER_SKIP_WHEN_CHARGING" = "1" ] && _should_skip_by_usage check_charging "plan-lock Battery Saver (charging)"; } && ! is_bs_exempt_app_running; then
         if [ "$(get_battery_saver_state)" = "disabled" ]; then
             apply_bs_pause_policy || true
             _append_item "BATTERY_SAVER=enable"
@@ -2533,33 +2866,33 @@ cmd_plan_reblock() {
     is_hotspot_active && _hotspot=1
     _plan_items=""
 
-    if [ "$WIFI_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_WIFI" = "1" ] && [ "$_hotspot" != "1" ] && ! is_wifi_ssid_exempt; then
-        if ! { [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && is_wifi_connected; }; then
+    if [ "$WIFI_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_WIFI" = "1" ] && [ "$_hotspot" != "1" ] && ! is_feature_exempt_by_app "wifi" && ! is_wifi_ssid_exempt; then
+        if ! { [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_wifi_connected "plan-reblock Wi-Fi"; }; then
             [ "$(get_wifi_state)" = "enabled" ] && _append_item "WIFI=disable"
         fi
     fi
-    if [ "$BT_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BT" = "1" ]; then
-        if ! { [ "$BT_ONLY_IF_UNUSED" = "1" ] && is_bt_connected; }; then
+    if [ "$BT_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BT" = "1" ] && ! is_feature_exempt_by_app "bt"; then
+        if ! { [ "$BT_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_bt_connected "plan-reblock Bluetooth"; }; then
             [ "$(get_bt_state)" = "enabled" ] && _append_item "BT=disable"
         fi
     fi
-    if [ "$DATA_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_DATA" = "1" ] && [ "$_hotspot" != "1" ]; then
-        if ! { [ "$DATA_ONLY_IF_UNUSED" = "1" ] && is_media_playing; }; then
+    if [ "$DATA_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_DATA" = "1" ] && [ "$_hotspot" != "1" ] && ! is_feature_exempt_by_app "data"; then
+        if ! { [ "$DATA_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_media_playing "plan-reblock Mobile Data (media)"; }; then
             [ "$(get_data_state)" = "enabled" ] && _append_item "DATA=disable"
         fi
     fi
-    if [ "$LOCATION_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_LOCATION" = "1" ]; then
-        if ! { [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && is_location_in_use; }; then
+    if [ "$LOCATION_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_LOCATION" = "1" ] && ! is_feature_exempt_by_app "location"; then
+        if ! { [ "$LOCATION_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_location_in_use "plan-reblock Location"; }; then
             [ "$(get_location_state)" = "enabled" ] && _append_item "LOCATION=disable"
         fi
     fi
-    if [ "$NFC_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_NFC" = "1" ]; then
+    if [ "$NFC_DISABLE_ON_LOCK" = "1" ] && [ "$BY_APP_NFC" = "1" ] && ! is_feature_exempt_by_app "nfc"; then
         [ "$(get_nfc_state)" = "enabled" ] && _append_item "NFC=disable"
     fi
-    if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_AIRPLANE" = "1" ] && [ "$_hotspot" != "1" ]; then
+    if [ "$AIRPLANE_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_AIRPLANE" = "1" ] && [ "$_hotspot" != "1" ] && ! is_feature_exempt_by_app "airplane"; then
         [ "$(get_airplane_state)" = "disabled" ] && _append_item "AIRPLANE=enable"
     fi
-    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BATTERY_SAVER" = "1" ] && ! is_charging && ! is_bs_exempt_app_running; then
+    if [ "$BATTERY_SAVER_ENABLE_ON_LOCK" = "1" ] && [ "$BY_APP_BATTERY_SAVER" = "1" ] && ! is_feature_exempt_by_app "battery_saver" && ! _should_skip_by_usage check_charging "plan-reblock Battery Saver (charging)" && ! is_bs_exempt_app_running; then
         if [ "$(get_battery_saver_state)" = "disabled" ]; then
             apply_bs_pause_policy || true
             _append_item "BATTERY_SAVER=enable"
@@ -2890,6 +3223,8 @@ UNLOCK_DELAY=$UNLOCK_DELAY
 RESTORE_ONLY_IF_BY_APP=$RESTORE_ONLY_IF_BY_APP
 KEEP_OFF_WHILE_LOCKED=$KEEP_OFF_WHILE_LOCKED (runs=$REBLOCK_RUNS/$MAX_REBLOCKS_PER_LOCK)
 BATTERY_SAVER_PAUSE_ALL_APPS=$BATTERY_SAVER_PAUSE_ALL_APPS
+BATTERY_SAVER_SKIP_WHEN_CHARGING=$BATTERY_SAVER_SKIP_WHEN_CHARGING
+APP_FEATURE_EXEMPTIONS=$APP_FEATURE_EXEMPTIONS (include_fgs=$APP_FEATURE_EXEMPT_INCLUDE_FGS)
 wifi=$(get_wifi_state) (connected=$_wifi_conn, ssid=${_ssid:-none}, exempt=$_ssid_exempt)
 bluetooth=$(get_bt_state) (connected=$_bt_conn)
 mobile_data=$(get_data_state) (media_playing=$_media)
@@ -2929,6 +3264,7 @@ _sanitize_conf_val() {
 _conf_key_type() {
     case "$1" in
         ENABLED|KEEP_OFF_WHILE_LOCKED|DEBUG_LOG|RESTORE_ONLY_IF_BY_APP|\
+        SCREEN_LOCK_IMMEDIATE_COMPAT|APP_FEATURE_EXEMPT_INCLUDE_FGS|\
         WIFI_DISABLE_ON_LOCK|WIFI_ENABLE_ON_UNLOCK|WIFI_ONLY_IF_UNUSED|WIFI_ONLY_IF_NOT_ENABLED|\
         BT_DISABLE_ON_LOCK|BT_ENABLE_ON_UNLOCK|BT_ONLY_IF_UNUSED|BT_ONLY_IF_NOT_ENABLED|\
         DATA_DISABLE_ON_LOCK|DATA_ENABLE_ON_UNLOCK|DATA_ONLY_IF_UNUSED|DATA_ONLY_IF_NOT_ENABLED|\
@@ -2937,7 +3273,7 @@ _conf_key_type() {
         CAMERA_DISABLE_ON_LOCK|CAMERA_ENABLE_ON_UNLOCK|CAMERA_ONLY_IF_NOT_ENABLED|\
         MIC_DISABLE_ON_LOCK|MIC_ENABLE_ON_UNLOCK|MIC_ONLY_IF_UNUSED|MIC_ONLY_IF_NOT_ENABLED|\
         AIRPLANE_ENABLE_ON_LOCK|AIRPLANE_DISABLE_ON_UNLOCK|AIRPLANE_ONLY_IF_BY_APP|\
-        BATTERY_SAVER_ENABLE_ON_LOCK|BATTERY_SAVER_DISABLE_ON_UNLOCK|BATTERY_SAVER_ONLY_IF_BY_APP|BATTERY_SAVER_PAUSE_ALL_APPS)
+        BATTERY_SAVER_ENABLE_ON_LOCK|BATTERY_SAVER_DISABLE_ON_UNLOCK|BATTERY_SAVER_ONLY_IF_BY_APP|BATTERY_SAVER_PAUSE_ALL_APPS|BATTERY_SAVER_SKIP_WHEN_CHARGING)
             echo "bool" ;;
         LOCK_DELAY|UNLOCK_DELAY|MAX_LOG_LINES|MAX_REBLOCKS_PER_LOCK)
             echo "int" ;;
@@ -2969,6 +3305,8 @@ _get_conf_val() {
         MAX_LOG_LINES) echo "$MAX_LOG_LINES" ;;
         RESTORE_ONLY_IF_BY_APP) echo "$RESTORE_ONLY_IF_BY_APP" ;;
         EXEMPT_APPS) echo "$EXEMPT_APPS" ;;
+        APP_FEATURE_EXEMPTIONS) echo "$APP_FEATURE_EXEMPTIONS" ;;
+        APP_FEATURE_EXEMPT_INCLUDE_FGS) echo "$APP_FEATURE_EXEMPT_INCLUDE_FGS" ;;
         WIFI_EXEMPT_SSIDS) echo "$WIFI_EXEMPT_SSIDS" ;;
         WIFI_DISABLE_ON_LOCK) echo "$WIFI_DISABLE_ON_LOCK" ;;
         WIFI_ENABLE_ON_UNLOCK) echo "$WIFI_ENABLE_ON_UNLOCK" ;;
@@ -3004,7 +3342,9 @@ _get_conf_val() {
         BATTERY_SAVER_DISABLE_ON_UNLOCK) echo "$BATTERY_SAVER_DISABLE_ON_UNLOCK" ;;
         BATTERY_SAVER_ONLY_IF_BY_APP) echo "$BATTERY_SAVER_ONLY_IF_BY_APP" ;;
         BATTERY_SAVER_EXEMPT_APPS) echo "$BATTERY_SAVER_EXEMPT_APPS" ;;
+        BATTERY_SAVER_ALWAYS_WHITELIST_APPS) echo "$BATTERY_SAVER_ALWAYS_WHITELIST_APPS" ;;
         BATTERY_SAVER_PAUSE_ALL_APPS) echo "$BATTERY_SAVER_PAUSE_ALL_APPS" ;;
+        BATTERY_SAVER_SKIP_WHEN_CHARGING) echo "$BATTERY_SAVER_SKIP_WHEN_CHARGING" ;;
         *) echo "" ;;
     esac
 }
@@ -3104,11 +3444,11 @@ cmd_config_menu() {
             ;;
         *"Battery Saver"*)
             printf '%s\n' \
-                "BATTERY_SAVER_ENABLE_ON_LOCK: $(_onoff "$BATTERY_SAVER_ENABLE_ON_LOCK") 锁屏开省电/暂停应用,BATTERY_SAVER_DISABLE_ON_UNLOCK: $(_onoff "$BATTERY_SAVER_DISABLE_ON_UNLOCK") 解锁关省电,BATTERY_SAVER_ONLY_IF_BY_APP: $(_onoff "$BATTERY_SAVER_ONLY_IF_BY_APP") 仅关闭本工具开启的省电,BATTERY_SAVER_PAUSE_ALL_APPS: $(_onoff "$BATTERY_SAVER_PAUSE_ALL_APPS") 省电时暂停全部非白名单应用,BATTERY_SAVER_EXEMPT_APPS: $(_csv_preview "$BATTERY_SAVER_EXEMPT_APPS") 运行时跳过省电的应用,<< 返回上级"
+                "BATTERY_SAVER_ENABLE_ON_LOCK: $(_onoff "$BATTERY_SAVER_ENABLE_ON_LOCK") 锁屏开省电/暂停应用,BATTERY_SAVER_DISABLE_ON_UNLOCK: $(_onoff "$BATTERY_SAVER_DISABLE_ON_UNLOCK") 解锁关省电,BATTERY_SAVER_ONLY_IF_BY_APP: $(_onoff "$BATTERY_SAVER_ONLY_IF_BY_APP") 仅关闭本工具开启的省电,BATTERY_SAVER_PAUSE_ALL_APPS: $(_onoff "$BATTERY_SAVER_PAUSE_ALL_APPS") 省电时暂停全部非白名单应用,BATTERY_SAVER_SKIP_WHEN_CHARGING: $(_onoff "$BATTERY_SAVER_SKIP_WHEN_CHARGING") 充电时跳过省电模式,BATTERY_SAVER_ALWAYS_WHITELIST_APPS: $(_csv_preview "$BATTERY_SAVER_ALWAYS_WHITELIST_APPS") 始终豁免省电的白名单应用,BATTERY_SAVER_EXEMPT_APPS: $(_csv_preview "$BATTERY_SAVER_EXEMPT_APPS") 运行时跳过省电的应用,<< 返回上级"
             ;;
         *Exemptions*)
             printf '%s\n' \
-                "EXEMPT_APPS: $(_csv_preview "$EXEMPT_APPS") 前台跳过全部锁屏动作,BATTERY_SAVER_EXEMPT_APPS: $(_csv_preview "$BATTERY_SAVER_EXEMPT_APPS") 运行时跳过省电的应用,WIFI_EXEMPT_SSIDS: $(_csv_preview "$WIFI_EXEMPT_SSIDS") 豁免的Wi-Fi名称,<< 返回上级"
+                "EXEMPT_APPS: $(_csv_preview "$EXEMPT_APPS") 前台跳过全部锁屏动作,APP_FEATURE_EXEMPTIONS: $(_csv_preview "$APP_FEATURE_EXEMPTIONS") 按应用豁免单项(包名:项1+项2),APP_FEATURE_EXEMPT_INCLUDE_FGS: $(_onoff "$APP_FEATURE_EXEMPT_INCLUDE_FGS") 按应用豁免包含前台服务,BATTERY_SAVER_EXEMPT_APPS: $(_csv_preview "$BATTERY_SAVER_EXEMPT_APPS") 运行时跳过省电的应用,WIFI_EXEMPT_SSIDS: $(_csv_preview "$WIFI_EXEMPT_SSIDS") 豁免的Wi-Fi名称,<< 返回上级"
             ;;
         *Wi-Fi*)
             printf '%s\n' \
