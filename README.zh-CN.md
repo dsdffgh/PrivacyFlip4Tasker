@@ -7,7 +7,7 @@
 ## 职责分工
 
 - **Tasker 原生负责**：息屏（`Display Off`）、解锁（`Display Unlocked`）、免锁亮屏（`Display On` + `%KEYG ~ off`）、Wi-Fi 已连接与 SSID（`%PF_WIFI_CONN` / `%PF_WIFI_SSID`）、蓝牙已连接状态（`%PF_BT_CONN`）、充电状态（`%PF_CHARGING`）、移动数据变化监听（`Custom Setting: Global mobile_data`）、锁屏延迟（`%PF_LOCK_DELAY`）、原生优先开关动作（`PF_ApplyNative`）和解锁取消任务。
-- **Shell 引擎 (`scripts/privacyflip.sh`，默认 Shizuku，可选 Root)**：统一由 `PF_RunShell` 调度（设置 `%PF_USE_ROOT=1` 或运行 `PF_ToggleRootMode` 可切换为 Root 执行）；负责 `plan-*` / `commit-*` 两段式编排、读回校验（`verify_state`）、传感器隐私开关（`cmd sensor_privacy`）、热点/定位占用/活跃播放与录音检测、原生失败时的 Shell 回退，以及只读自检（`doctor`）。
+- **Shell 引擎 (`scripts/privacyflip.sh`，默认 Shizuku，可选 Root)**：统一由 `PF_RunShell`（特权）和 `PF_RunLocalShell`（本地 UI/配置）调度。`privacyflip.sh` 是整个项目的核心状态机与系统控制引擎：负责安全解析 `privacyflip.conf` / `privacyflip.state`、执行带 `PLAN_ID` 与 `PF_ENV_GEN` 校验的 `plan-*` / `commit-*` 两段式编排、维护 `mkdir` + 持有者 token 互斥锁、执行三态 `Only If Unused` 检测（`active` / `inactive` / `unknown` 未知时安全跳过）、计算分应用分作用域豁免（`@fg` / `@run`、`bs_wl` 与 `location_mode=0` GPS 保护）、切换 Android 12+ `cmd sensor_privacy`、原生失败时回退 Shell、执行读回校验（`verify_state`），并支撑 `PF_Settings` / `PF_ExemptPicker` 图形化菜单与 `doctor` 自检。
 
 ## 功能对照与局限说明
 
@@ -19,15 +19,18 @@
 | 定位锁屏关闭 / 解锁恢复 | 已实现 | 移植自 `ConnectionStateChecker.kt` 的 `dumpsys appops` 检测 |
 | NFC 锁屏关闭 / 解锁恢复 | 已实现 | Android 15+ 优先 `cmd nfc`，可选最多 3 次自动重试 |
 | 相机 / 麦克风隐私开关 | 已实现 | Android 12+ `cmd sensor_privacy`；**默认关闭锁屏关麦**以保护录音 |
-| 飞行模式 / 省电模式 | 已实现 | 充电中或 `BATTERY_SAVER_EXEMPT_APPS` 中应用正在运行时（前台或活跃前台服务，如 `com.ollix.fogofworld`）跳过省电模式；`BATTERY_SAVER_PAUSE_ALL_APPS` 控制是否通过 `battery_saver_constants` 暂停全部非白名单后台应用，并在解锁时还原原始值 |
-| 严格 `BY_APP_*` 所有权与 `ENABLED=0` 残留恢复 | 已实现 | 默认 `RESTORE_ONLY_IF_BY_APP=1`，解锁时不误开手动关闭的项；恢复失败保留标记。即使总开关改为 `ENABLED=0`，下一次解锁仍会恢复此前由本工具改动的残留项 |
-| 并发锁 / 世代号防乱序 / 原子状态写 | 已实现 | `mkdir` 互斥锁（60s stale 回收）+ `PF_ENV_GEN` supersede 检查 + `mv -f` |
-| `Keep Off While Locked`（`ReblockWatcher`） | 已实现 | 默认关闭（`KEEP_OFF_WHILE_LOCKED=0`）；开启后通过 6 个系统广播 + `Custom Setting (Global: mobile_data)` 监听并在 2 秒去抖后仅重关 `BY_APP_*=1` 项，每次锁屏上限 `MAX_REBLOCKS_PER_LOCK=5` |
+| 飞行模式 / 省电模式 | 已实现 | 支持充电跳过开关（`BATTERY_SAVER_SKIP_WHEN_CHARGING=1`）及 `BATTERY_SAVER_EXEMPT_APPS` 运行中跳过；支持 `BATTERY_SAVER_ALWAYS_WHITELIST_APPS` 永久白名单、按应用 `@fg:bs_wl` 锁屏临时白名单、`location_mode=0` GPS 保护、`BATTERY_SAVER_PAUSE_ALL_APPS`（解锁自动还原 `battery_saver_constants`），以及 Pixel 超级省电（`Flipendo`）冲突告警 |
+| 立即锁屏（`Instantly`）兼容 | 已实现 | `LOCK_TRIGGER_MODE="auto"` + `SCREEN_LOCK_IMMEDIATE_COMPAT=1` 兼容息屏即锁；Android 17 锁屏后 `get_foreground_pkg()` 自动回退读取 `mFocusedApp` / `topDisplayFocusedRootTask` / `mLastPausedActivity` |
+| 分应用分作用域豁免 | 已实现 | `APP_FEATURE_EXEMPTIONS` 支持 `包名@fg:项1+项2`（仅前台）与 `包名@run:项1+项2`（前台或前台服务），含 `bs_wl`（全局保持省电开启，仅对该应用临时豁免） |
+| 严格 `BY_APP_*` 所有权与 `ENABLED=0` 残留恢复 | 已实现 | 默认 `RESTORE_ONLY_IF_BY_APP=1`，解锁时不误开手动关闭的项；`STATE_BOOT_ID` 校验在重启后自动清理过期认领；即使总开关改为 `ENABLED=0`，下一次解锁仍会恢复此前由本工具改动的残留项 |
+| 并发锁 / `PLAN_ID` 防错配 / 原子状态写 | 已实现 | 持有者 token + 死 PID 回收的 `mkdir` 互斥锁 + `PF_ENV_GEN` supersede + `PLAN_ID` 校验（不匹配直接中止，不做隐式降级）+ `mv -f` |
+| 三态 `Only If Unused` 检测 | 已实现 | 区分 `active` / `inactive` / `unknown`，读取失败或格式未知时输出 `[WARN]` 并安全跳过 |
+| `Keep Off While Locked`（`ReblockWatcher`） | 已实现 | 默认关闭（`KEEP_OFF_WHILE_LOCKED=0`）；开启后通过 6 个系统广播 + `Custom Setting (Global: mobile_data)` 监听，`PF_OnReblock` 首步检查开关避免任务队列打满，上限 `MAX_REBLOCKS_PER_LOCK=5` |
 | 原生动作优先 + Shell 回退 | 已实现 | 默认 `ACTION_MODE="native"`：`plan-*` 生成清单 → `PF_ApplyNative` 调用 Tasker 原生开关（`425`/`294`/`433`/`905`/`317`/`333`/`175`）→ `commit-*` 读回校验并在未生效时回退 Shell；设为 `ACTION_MODE="shell"` 则全程走 Shell |
 | 统一读回校验与 `doctor` 自检 | 已实现 | 所有开关切换前后的 `BY_APP_*` 认领与释放均经过 `verify_state` 读回确认；提供只读 `doctor` 子命令（Tasker 内可运行 `PF_Doctor`）检查权限、ROM 限制与原版冲突 |
 | 多后端特权检测与 Root 开关 | 已实现 | `PRIVILEGE_BACKEND` 支持 `auto`（`root` > `root-su` > `shizuku`）/ `root` / `shizuku` / `direct`；Tasker 内可通过 `PF_ToggleRootMode`（`%PF_USE_ROOT`）在 Shizuku 与 Root 执行之间切换。Dhizuku 依赖 Java Device Owner Binder，纯 Shell 不可用 |
 | 快捷设置磁贴与锁屏防误关保护 | 已实现 | 内置 `PF_SetupTile` / `PF_SyncTile` 绑定 Tasker 磁贴 #2（`active` / `inactive` / `unavailable`），锁屏时拒绝关闭保护（`--locked`） |
-| Tasker 交互式设置菜单（`PF_Settings`） | 已实现 | 在 Tasker 中运行 `PF_Settings`（`List Dialog` + `Input Dialog`）即可分组查看与修改全部配置项、切换 Root/Shizuku（`%PF_USE_ROOT`）与 `%PF_LOCK_DELAY` |
+| 图形化设置 (`PF_Settings` / `PF_ExemptPicker`) 与自动引导 (`PF_Bootstrap`) | 已实现 | `PF_Settings` 支持顶部一键切换 `ENABLED`、分组修改配置及调用 `PF_ExemptPicker` 图形化选应用/作用域/豁免项；从 TaskerNet 首次导入后打开 `PF_Settings`（或运行 `PF_Bootstrap`）会自动下载 `privacyflip.sh` 与 `privacyflip.conf` |
 
 ## 与上一版相比的工程修正
 
@@ -44,7 +47,7 @@
 - `config/privacyflip.conf`：默认配置（已脱敏，不含个人 Wi-Fi SSID）
 - `tasker/PrivacyFlip4Tasker.prj.xml`：Tasker 项目文件（项目名 `PrivacyFlip`）
 - `tools/deploy.ps1`：通过 ADB 推送到手机并执行 `status` 冒烟测试
-- `tests/run_tests.py`：22 项离线回归测试（含历史日志噪音、多用户干扰、CRLF、并发锁、世代号、`ENABLED=0` 残留恢复、省电运行中应用豁免、`config-*` 与 XML 完整性校验）
+- `tests/run_tests.py`：32 项离线回归测试（含历史日志噪音、多用户干扰、CRLF、并发锁与死 PID 回收、`PLAN_ID` 防错配、三态 `Only If Unused`、`run_priv` 引号转义与配置校验、`boot_id` 重启对账、立即锁屏兼容、分作用域 `@fg`/`@run` 与 `bs_wl` 豁免、锁屏前台回退与 `location_mode=0` GPS 保护、`config-*` 与 XML 完整性校验）
 
 ## 部署与配置
 
@@ -75,7 +78,7 @@ python .\tests\run_tests.py
 
 完整的逐项测试操作、前置条件与观测输出见 [docs/TEST_REPORT.zh-CN.md](docs/TEST_REPORT.zh-CN.md)。
 
-- **Pixel 9（Android 16，Shizuku + Tasker 6.7.9）**：已完成部署、Tasker 项目加载与 `PF_Status`/`PF_SetupTile` 试跑，全部 9 项开关、豁免、世代号 supersede、锁屏防误关、`reblock` 与充电/手动状态保护均已实测通过。
+- **Pixel 9（Android 16/17，Shizuku + Tasker 6.7.9）**：已完成全部 9 项开关、`Instantly` 立即锁屏兼容、分作用域 `@fg`/`@run` 与 `bs_wl` 豁免、`location_mode=0` GPS 保护、世代号 supersede、锁屏防误关、`reblock` 与 7 款常用应用实测。**Pixel 注意事项**：Pixel 的 **超级省电模式**（`com.google.android.flipendo`）会绕过 Android 标准 `deviceidle whitelist` 强行挂起应用，且非 Root/Shizuku 无法解除；建议在系统电池设置中选择 **标准省电模式**（配合本项目的 `BATTERY_SAVER_PAUSE_ALL_APPS=1` 即可强力限制后台并遵守白名单），或在超级省电「必要应用」中手动放行目标应用，并冻结/卸载原版 `io.github.dorumrr.privacyflip`。
 - **OPPO PFEM10（Android 13 / ColorOS 13，ADB shell 隔离测试）**：开启「禁止权限监控」并授予 Tasker `WRITE_SECURE_SETTINGS` 后，定位（`location_mode` 3↔0）、Wi-Fi、蓝牙、移动数据、飞行模式、省电模式、原生优先 `plan-*`/`commit-*` 与只读 `doctor` 均已验证；`sensor_privacy` 读回校验修复后不再误认领所有权；`doctor` 同时检出了该机上仍启用的原版 `io.github.dorumrr.privacyflip` 并发干扰。
 
 ## 许可协议
