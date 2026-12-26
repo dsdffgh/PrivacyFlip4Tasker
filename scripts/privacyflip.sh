@@ -8,6 +8,8 @@ PF_LOG="${PF_LOG:-/sdcard/Tasker/log/privacyflip.log}"
 PF_LOCKDIR="${PF_LOCKDIR:-$(dirname "$PF_STATE")/.privacyflip.lock}"
 PF_GEN_FILE="${PF_GEN_FILE:-$(dirname "$PF_STATE")/.privacyflip.unlock_gen}"
 PF_PENDING_FILE="${PF_PENDING_FILE:-$(dirname "$PF_STATE")/.privacyflip.pending}"
+PF_FLIPENDO_FILE="${PF_FLIPENDO_FILE:-$(dirname "$PF_STATE")/.privacyflip.flipendo_checked}"
+PF_RULES_FILE="${PF_RULES_FILE:-$(dirname "$PF_STATE")/privacyflip.rules.conf}"
 PF_SLEEP_CMD="${PF_SLEEP_CMD:-sleep}"
 PF_BOOT_ID_FILE="${PF_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 PF_LOCK_STALE_SEC="${PF_LOCK_STALE_SEC:-180}"
@@ -111,6 +113,10 @@ _LOCK_HELD=0
 _LOCK_TOKEN=""
 _LOCK_GEN=""
 _RESOLVED_BACKEND=""
+_CACHED_FG_PKG=""
+_CACHED_FG_PKG_SET=0
+_EXEMPT_YES_FEATS=""
+_EXEMPT_NO_FEATS=""
 
 # ---------- Helpers ----------
 ensure_parent_dir() {
@@ -804,6 +810,14 @@ invalidate_cache() {
     [ -z "$_CACHE_DIR" ] && return 0
     _safe=$(echo "$1" | tr '. ' '__')
     rm -f "$_CACHE_DIR/${_safe}.txt" 2>/dev/null || true
+    case "$1" in
+        "activity activities"|"activity services"|"")
+            _CACHED_FG_PKG=""
+            _CACHED_FG_PKG_SET=0
+            _EXEMPT_YES_FEATS=""
+            _EXEMPT_NO_FEATS=""
+            ;;
+    esac
 }
 
 # verify_state <getter_cmd> <expected_state> [attempts] [delay_sec] [cache_svc]
@@ -1046,6 +1060,14 @@ is_screen_locked() {
 }
 
 get_foreground_pkg() {
+    if [ "$_CACHED_FG_PKG_SET" = "1" ]; then
+        if [ -n "$_CACHED_FG_PKG" ]; then
+            echo "$_CACHED_FG_PKG"
+            return 0
+        fi
+        echo ""
+        return 1
+    fi
     _f=$(cached_dumpsys activity activities)
     _line=$(grep -E 'mResumedActivity|topResumedActivity' "$_f" 2>/dev/null | head -n 1)
     _pkg=""
@@ -1070,6 +1092,8 @@ get_foreground_pkg() {
             _pkg=$(echo "$_line" | sed -nE 's/.*[[:space:]]([A-Za-z0-9._-]+)\/[A-Za-z0-9._$-]+.*/\1/p' | head -n 1 | tr -d '\r ')
         fi
     fi
+    _CACHED_FG_PKG="$_pkg"
+    _CACHED_FG_PKG_SET=1
     if [ -n "$_pkg" ]; then
         echo "$_pkg"
         return 0
@@ -1376,6 +1400,12 @@ is_feature_exempt_by_app() {
     _target_feat=$(_normalize_feature_name "$1")
     [ -z "$_target_feat" ] && return 1
     [ -z "$APP_FEATURE_EXEMPTIONS" ] && return 1
+    case " $_EXEMPT_YES_FEATS " in
+        *" $_target_feat "*) return 0 ;;
+    esac
+    case " $_EXEMPT_NO_FEATS " in
+        *" $_target_feat "*) return 1 ;;
+    esac
     _fg_pkg=$(get_foreground_pkg || true)
     _old_ifs="$IFS"
     set -f
@@ -1424,6 +1454,7 @@ is_feature_exempt_by_app() {
             if [ -n "$_fg_pkg" ] && [ "$_fg_pkg" = "$_rpkg" ]; then
                 IFS="$_old_ifs"
                 set +f
+                _EXEMPT_YES_FEATS="$_EXEMPT_YES_FEATS $_target_feat"
                 log_msg "INFO" "$_target_feat skipped (app feature exemption foreground: $_rpkg)"
                 return 0
             fi
@@ -1436,6 +1467,7 @@ is_feature_exempt_by_app() {
             if [ "$_check_fgs" = "1" ] && is_pkg_running_fgs "$_rpkg"; then
                 IFS="$_old_ifs"
                 set +f
+                _EXEMPT_YES_FEATS="$_EXEMPT_YES_FEATS $_target_feat"
                 log_msg "INFO" "$_target_feat skipped (app feature exemption foreground service: $_rpkg)"
                 return 0
             fi
@@ -1443,6 +1475,7 @@ is_feature_exempt_by_app() {
     done
     IFS="$_old_ifs"
     set +f
+    _EXEMPT_NO_FEATS="$_EXEMPT_NO_FEATS $_target_feat"
     return 1
 }
 
@@ -1516,6 +1549,7 @@ merge_bs_constants() {
 
 ensure_bs_always_whitelist() {
     [ -z "$BATTERY_SAVER_ALWAYS_WHITELIST_APPS" ] && return 0
+    _wl_file=$(cached_dumpsys deviceidle whitelist)
     _wl_added=""
     _old_ifs="$IFS"
     set -f
@@ -1524,6 +1558,9 @@ ensure_bs_always_whitelist() {
         _wpkg="${_wpkg#"${_wpkg%%[![:space:]]*}"}"
         _wpkg="${_wpkg%"${_wpkg##*[![:space:]]}"}"
         [ -z "$_wpkg" ] && continue
+        if [ -s "$_wl_file" ] && grep -q ",${_wpkg}," "$_wl_file" 2>/dev/null; then
+            continue
+        fi
         run_priv cmd deviceidle whitelist "+$_wpkg" >/dev/null 2>&1 || true
         if [ -z "$_wl_added" ]; then
             _wl_added="$_wpkg"
@@ -1533,13 +1570,16 @@ ensure_bs_always_whitelist() {
     done
     IFS="$_old_ifs"
     set +f
-    [ -n "$_wl_added" ] && log_msg "INFO" "Ensured Battery Saver always-whitelist: $_wl_added"
+    if [ -n "$_wl_added" ]; then
+        invalidate_cache "deviceidle whitelist"
+        log_msg "INFO" "Ensured Battery Saver always-whitelist: $_wl_added"
+    fi
     return 0
 }
 
 apply_temp_bs_whitelist() {
     [ -z "$APP_FEATURE_EXEMPTIONS" ] && return 0
-    _cur_wl=$(dumpsys deviceidle whitelist 2>/dev/null || true)
+    _wl_file=$(cached_dumpsys deviceidle whitelist)
     _fg_pkg=$(get_foreground_pkg || true)
     _old_ifs="$IFS"
     set -f
@@ -1592,7 +1632,7 @@ apply_temp_bs_whitelist() {
             fi
         fi
         [ "$_matched" = "1" ] || continue
-        if echo "$_cur_wl" | grep -q ",${_rpkg},"; then
+        if [ -s "$_wl_file" ] && grep -q ",${_rpkg}," "$_wl_file" 2>/dev/null; then
             continue
         fi
         if csv_contains "$BATTERY_SAVER_ALWAYS_WHITELIST_APPS" "$_rpkg"; then
@@ -1644,9 +1684,18 @@ is_flipendo_aggressive() {
 apply_bs_pause_policy() {
     ensure_bs_always_whitelist || true
     apply_temp_bs_whitelist || true
-    if is_flipendo_aggressive; then
-        if [ -n "$BATTERY_SAVER_ALWAYS_WHITELIST_APPS" ] || [ -n "$TEMP_BS_WHITELIST_ADDED" ]; then
-            log_msg "WARN" "Pixel Extreme Battery Saver (Flipendo) is active: it suspends apps independently of deviceidle whitelist and cannot be overridden by shell/Shizuku. Add exempt apps to Extreme Battery Saver Essential apps or switch to Standard Battery Saver."
+    _cur_boot=$(get_boot_id || true)
+    _flip_checked=""
+    [ -f "$PF_FLIPENDO_FILE" ] && _flip_checked=$(cat "$PF_FLIPENDO_FILE" 2>/dev/null | tr -d '\r\n ')
+    if [ "${PF_CHECK_FLIPENDO:-0}" = "1" ] || [ -z "$_cur_boot" ] || [ "$_flip_checked" != "$_cur_boot" ]; then
+        if is_flipendo_aggressive; then
+            if [ -n "$BATTERY_SAVER_ALWAYS_WHITELIST_APPS" ] || [ -n "$TEMP_BS_WHITELIST_ADDED" ]; then
+                log_msg "WARN" "Pixel Extreme Battery Saver (Flipendo) is active: it suspends apps independently of deviceidle whitelist and cannot be overridden by shell/Shizuku. Add exempt apps to Extreme Battery Saver Essential apps or switch to Standard Battery Saver."
+            fi
+        fi
+        if [ -n "$_cur_boot" ]; then
+            ensure_parent_dir "$PF_FLIPENDO_FILE"
+            printf '%s\n' "$_cur_boot" > "$PF_FLIPENDO_FILE" 2>/dev/null || true
         fi
     fi
     _cur=$(settings get global battery_saver_constants 2>/dev/null | tr -d '\r')
@@ -1954,11 +2003,11 @@ cmd_lock() {
     if [ "$WIFI_DISABLE_ON_LOCK" = "1" ]; then
         if [ "$_hotspot" = "1" ]; then
             log_msg "INFO" "Wi-Fi skipped (hotspot active)"
-        elif is_feature_exempt_by_app "wifi"; then
-            :
         elif is_wifi_ssid_exempt; then
             _ssid=$(get_wifi_ssid)
             log_msg "INFO" "Wi-Fi skipped (exempt SSID: $_ssid)"
+        elif is_feature_exempt_by_app "wifi"; then
+            :
         elif [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_wifi_connected "Wi-Fi"; then
             :
         else
@@ -2576,7 +2625,7 @@ cmd_plan_lock() {
     is_hotspot_active && _hotspot=1
     _plan_items=""
 
-    if [ "$WIFI_DISABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ] && ! is_feature_exempt_by_app "wifi" && ! is_wifi_ssid_exempt; then
+    if [ "$WIFI_DISABLE_ON_LOCK" = "1" ] && [ "$_hotspot" != "1" ] && ! is_wifi_ssid_exempt && ! is_feature_exempt_by_app "wifi"; then
         if ! { [ "$WIFI_ONLY_IF_UNUSED" = "1" ] && _should_skip_by_usage check_wifi_connected "plan-lock Wi-Fi"; }; then
             [ "$(get_wifi_state)" = "enabled" ] && _append_item "WIFI=disable"
         fi
@@ -3436,7 +3485,7 @@ cmd_config_menu() {
     _grp="${1:-root}"
     case "$_grp" in
         ''|root)
-            printf '%s\n' "★ 总开关 ENABLED: $(_onoff "$ENABLED") (点击立即切换),★ 图形化管理豁免应用 (选App+选保护项),★ 查看当前状态 (Status),★ 运行自检 (Doctor),[总开关] Global & Mode,[省电/暂停应用] Battery Saver,[应用豁免] Exemptions,[Wi-Fi] Wi-Fi,[蓝牙] Bluetooth,[移动数据] Mobile Data,[定位] Location,[NFC] NFC,[相机与麦克风] Camera & Mic,[飞行模式] Airplane Mode,[Tasker运行项] Root & LockDelay"
+            printf '%s\n' "★ 总开关 ENABLED: $(_onoff "$ENABLED") (点击立即切换),★ 图形化管理豁免应用 (选App+选保护项),★ 导出应用豁免配置 (Export Rules),★ 导入应用豁免配置 (Import Rules),★ 查看当前状态 (Status),★ 运行自检 (Doctor),[总开关] Global & Mode,[省电/暂停应用] Battery Saver,[应用豁免] Exemptions,[Wi-Fi] Wi-Fi,[蓝牙] Bluetooth,[移动数据] Mobile Data,[定位] Location,[NFC] NFC,[相机与麦克风] Camera & Mic,[飞行模式] Airplane Mode,[Tasker运行项] Root & LockDelay"
             ;;
         *Global*)
             printf '%s\n' \
@@ -3682,6 +3731,158 @@ cmd_config_exempt_del() {
     echo "DELETED|$_del"
 }
 
+_merge_csv_simple() {
+    _m_base="$1"
+    _m_add="$2"
+    _m_out="$_m_base"
+    _m_old_ifs="$IFS"
+    set -f
+    IFS=','
+    for _m_item in $_m_add; do
+        _m_item="${_m_item#"${_m_item%%[![:space:]]*}"}"
+        _m_item="${_m_item%"${_m_item##*[![:space:]]}"}"
+        [ -z "$_m_item" ] && continue
+        if [ -z "$_m_out" ]; then
+            _m_out="$_m_item"
+        else
+            IFS="$_m_old_ifs"
+            if ! csv_contains "$_m_out" "$_m_item"; then
+                _m_out="${_m_out},${_m_item}"
+            fi
+            IFS=','
+        fi
+    done
+    IFS="$_m_old_ifs"
+    set +f
+    echo "$_m_out"
+}
+
+_merge_feature_exemptions() {
+    _base="$1"
+    _add="$2"
+    _out=""
+    # Build prefix list from _add (each pkg@scope overrides matching entry in _base)
+    _override_keys=""
+    _old_ifs="$IFS"
+    set -f
+    IFS=','
+    for _r in $_add; do
+        _r="${_r#"${_r%%[![:space:]]*}"}"
+        _r="${_r%"${_r##*[![:space:]]}"}"
+        [ -z "$_r" ] && continue
+        _rk="${_r%%:*}"
+        if [ -z "$_override_keys" ]; then
+            _override_keys="$_rk"
+        else
+            _override_keys="${_override_keys},${_rk}"
+        fi
+    done
+    for _r in $_base; do
+        _r="${_r#"${_r%%[![:space:]]*}"}"
+        _r="${_r%"${_r##*[![:space:]]}"}"
+        [ -z "$_r" ] && continue
+        _rk="${_r%%:*}"
+        if [ -n "$_override_keys" ] && csv_contains "$_override_keys" "$_rk"; then
+            continue
+        fi
+        if [ -z "$_out" ]; then
+            _out="$_r"
+        else
+            _out="${_out},${_r}"
+        fi
+    done
+    for _r in $_add; do
+        _r="${_r#"${_r%%[![:space:]]*}"}"
+        _r="${_r%"${_r##*[![:space:]]}"}"
+        [ -z "$_r" ] && continue
+        if [ -z "$_out" ]; then
+            _out="$_r"
+        else
+            _out="${_out},${_r}"
+        fi
+    done
+    IFS="$_old_ifs"
+    set +f
+    echo "$_out"
+}
+
+cmd_export_rules() {
+    _dest="${1:-$PF_RULES_FILE}"
+    [ -z "$_dest" ] && _dest="$PF_RULES_FILE"
+    ensure_parent_dir "$_dest"
+    _tmp="${_dest}.tmp.$$"
+    {
+        echo "# PrivacyFlip4Tasker portable app/SSID rules (POSIX sh compatible)"
+        echo "# Import with: sh privacyflip.sh import-rules \"$_dest\" [merge|replace]"
+        printf 'EXEMPT_APPS="%s"\n' "$(_sanitize_conf_val "$EXEMPT_APPS")"
+        printf 'WIFI_EXEMPT_SSIDS="%s"\n' "$(_sanitize_conf_val "$WIFI_EXEMPT_SSIDS")"
+        printf 'APP_FEATURE_EXEMPTIONS="%s"\n' "$(_sanitize_conf_val "$APP_FEATURE_EXEMPTIONS")"
+        printf 'APP_FEATURE_EXEMPT_INCLUDE_FGS=%s\n' "$APP_FEATURE_EXEMPT_INCLUDE_FGS"
+        printf 'BATTERY_SAVER_EXEMPT_APPS="%s"\n' "$(_sanitize_conf_val "$BATTERY_SAVER_EXEMPT_APPS")"
+        printf 'BATTERY_SAVER_ALWAYS_WHITELIST_APPS="%s"\n' "$(_sanitize_conf_val "$BATTERY_SAVER_ALWAYS_WHITELIST_APPS")"
+    } > "$_tmp" || { rm -f "$_tmp" 2>/dev/null; echo "ERR|cannot write $_dest" >&2; return 1; }
+    mv -f "$_tmp" "$_dest"
+    log_msg "INFO" "exported app rules to $_dest"
+    echo "EXPORTED|$_dest"
+}
+
+cmd_import_rules() {
+    _src="${1:-$PF_RULES_FILE}"
+    _mode="${2:-merge}"
+    case "$_mode" in
+        merge|replace) : ;;
+        *) echo "ERR|mode must be merge or replace" >&2; return 2 ;;
+    esac
+    if [ -z "$_src" ] || [ ! -r "$_src" ]; then
+        echo "ERR|rules file not readable: $_src" >&2
+        return 1
+    fi
+    _count=0
+    while IFS= read -r _raw || [ -n "$_raw" ]; do
+        _line=$(printf '%s' "$_raw" | tr -d '\r')
+        _line="${_line#"${_line%%[![:space:]]*}"}"
+        case "$_line" in
+            ''|'#'*) continue ;;
+            *=*)
+                _k="${_line%%=*}"
+                _v="${_line#*=}"
+                _k="${_k%"${_k##*[![:space:]]}"}"
+                _v=$(_strip_quotes "$_v")
+                _v=$(_sanitize_conf_val "$_v")
+                ;;
+            *) continue ;;
+        esac
+        case "$_k" in
+            EXEMPT_APPS|WIFI_EXEMPT_SSIDS|BATTERY_SAVER_EXEMPT_APPS|BATTERY_SAVER_ALWAYS_WHITELIST_APPS)
+                if [ "$_mode" = "merge" ]; then
+                    _cur_v=$(_get_conf_val "$_k")
+                    _v=$(_merge_csv_simple "$_cur_v" "$_v")
+                fi
+                _write_conf_kv "$_k" "$_v" || return $?
+                _count=$((_count + 1))
+                ;;
+            APP_FEATURE_EXEMPTIONS)
+                if [ "$_mode" = "merge" ]; then
+                    _cur_v=$(_get_conf_val "$_k")
+                    _v=$(_merge_feature_exemptions "$_cur_v" "$_v")
+                fi
+                _write_conf_kv "$_k" "$_v" || return $?
+                _count=$((_count + 1))
+                ;;
+            APP_FEATURE_EXEMPT_INCLUDE_FGS)
+                _write_conf_kv "$_k" "$_v" || return $?
+                _count=$((_count + 1))
+                ;;
+            *)
+                # Ignore non-rule keys for safety (e.g. ENABLED, ACTION_MODE)
+                continue
+                ;;
+        esac
+    done < "$_src"
+    log_msg "INFO" "imported app rules from $_src (mode=$_mode keys=$_count)"
+    echo "IMPORTED|mode=$_mode|keys=$_count|file=$_src"
+}
+
 # ---------- Main ----------
 _cmd="${1:-status}"
 [ $# -gt 0 ] && shift
@@ -3697,6 +3898,8 @@ case "$_cmd" in
     config-exempt-list) cmd_config_exempt_list; exit $? ;;
     config-exempt-add) cmd_config_exempt_add "${1:-}" "${2:-}" "${3:-}"; exit $? ;;
     config-exempt-del) cmd_config_exempt_del "${1:-}"; exit $? ;;
+    export-rules) cmd_export_rules "${1:-}"; exit $? ;;
+    import-rules) cmd_import_rules "${1:-}" "${2:-merge}"; exit $? ;;
 esac
 
 init_cache_dir || true

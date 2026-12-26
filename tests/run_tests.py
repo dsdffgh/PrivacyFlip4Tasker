@@ -1585,6 +1585,85 @@ fi
         self.assertEqual(rl2.returncode, 0, rl2.stderr)
         self.assertIn("cmd deviceidle whitelist +com.ollix.fogofworld", self.read_calls())
 
+    def test_33_always_whitelist_skips_existing_packages(self):
+        # Packages already present in dumpsys deviceidle whitelist must NOT trigger
+        # redundant `cmd deviceidle whitelist +<pkg>` IPC calls on every lock.
+        (self.state_dir / "dumpsys_deviceidle_wl").write_text(
+            "user,com.google.android.dialer,10100\n",
+            encoding="utf-8",
+        )
+        self.write_conf(
+            "ACTION_MODE=shell\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\n"
+            "BATTERY_SAVER_DISABLE_ON_UNLOCK=1\n"
+            "BATTERY_SAVER_EXEMPT_APPS=\"\"\n"
+            "BATTERY_SAVER_ALWAYS_WHITELIST_APPS=\"com.google.android.dialer,com.google.android.apps.recorder\"\n"
+            "APP_FEATURE_EXEMPTIONS=\"\"\n"
+            "WIFI_DISABLE_ON_LOCK=0\nBT_DISABLE_ON_LOCK=0\nLOCATION_DISABLE_ON_LOCK=0\nNFC_DISABLE_ON_LOCK=0\nCAMERA_DISABLE_ON_LOCK=0\nMIC_DISABLE_ON_LOCK=0\n"
+        )
+        self.calls_log.unlink(missing_ok=True)
+        rl = self.run_script("lock")
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        calls = self.read_calls()
+        self.assertNotIn("cmd deviceidle whitelist +com.google.android.dialer", calls)
+        self.assertIn("cmd deviceidle whitelist +com.google.android.apps.recorder", calls)
+
+    def test_34_export_and_import_rules_merge_and_replace(self):
+        rules_path = self.state_dir / "portable.rules.conf"
+        self.write_conf(
+            "ENABLED=1\n"
+            "ACTION_MODE=shell\n"
+            'EXEMPT_APPS="com.alpha"\n'
+            'WIFI_EXEMPT_SSIDS="HomeWiFi"\n'
+            'APP_FEATURE_EXEMPTIONS="com.urbandroid.sleep@run:bt+mic,com.spotify.music@fg:bs_wl"\n'
+            "APP_FEATURE_EXEMPT_INCLUDE_FGS=1\n"
+            'BATTERY_SAVER_EXEMPT_APPS=""\n'
+            'BATTERY_SAVER_ALWAYS_WHITELIST_APPS="com.google.android.dialer"\n'
+        )
+        rexp = self.run_script("export-rules", str(rules_path))
+        self.assertEqual(rexp.returncode, 0, rexp.stderr)
+        self.assertEqual(rexp.stdout.strip(), f"EXPORTED|{rules_path}")
+        exported = rules_path.read_text(encoding="utf-8")
+        self.assertIn('WIFI_EXEMPT_SSIDS="HomeWiFi"', exported)
+        self.assertIn('com.urbandroid.sleep@run:bt+mic', exported)
+        self.assertNotIn("ACTION_MODE", exported)
+        self.assertNotIn("ENABLED=", exported)
+
+        # Merge mode: override matching pkg@scope, preserve unrelated apps, deduplicate CSV, ignore ENABLED=0
+        merge_file = self.state_dir / "incoming.rules.conf"
+        merge_file.write_text(
+            "ENABLED=0\n"
+            "ACTION_MODE=native\n"
+            'EXEMPT_APPS="com.alpha,com.beta"\n'
+            'WIFI_EXEMPT_SSIDS="WorkWiFi"\n'
+            'APP_FEATURE_EXEMPTIONS="com.urbandroid.sleep@run:bt+mic+bs_wl,com.new.app@fg:wifi"\n'
+            "APP_FEATURE_EXEMPT_INCLUDE_FGS=0\n",
+            encoding="utf-8",
+        )
+        rimp = self.run_script("import-rules", str(merge_file), "merge")
+        self.assertEqual(rimp.returncode, 0, rimp.stderr)
+        self.assertIn("IMPORTED|mode=merge|keys=4|", rimp.stdout)
+        conf_after = self.conf_path.read_text(encoding="utf-8")
+        self.assertIn("ENABLED=1", conf_after)
+        self.assertIn("ACTION_MODE=shell", conf_after)
+        self.assertIn('EXEMPT_APPS="com.alpha,com.beta"', conf_after)
+        self.assertIn('WIFI_EXEMPT_SSIDS="HomeWiFi,WorkWiFi"', conf_after)
+        self.assertIn("com.spotify.music@fg:bs_wl", conf_after)
+        self.assertIn("com.urbandroid.sleep@run:bt+mic+bs_wl", conf_after)
+        self.assertNotIn('com.urbandroid.sleep@run:bt+mic,', conf_after)
+        self.assertIn("com.new.app@fg:wifi", conf_after)
+        self.assertIn("APP_FEATURE_EXEMPT_INCLUDE_FGS=0", conf_after)
+
+        # Replace mode: restores exported rules cleanly
+        rrep = self.run_script("import-rules", str(rules_path), "replace")
+        self.assertEqual(rrep.returncode, 0, rrep.stderr)
+        self.assertIn("IMPORTED|mode=replace|keys=6|", rrep.stdout)
+        conf_rep = self.conf_path.read_text(encoding="utf-8")
+        self.assertIn('WIFI_EXEMPT_SSIDS="HomeWiFi"', conf_rep)
+        self.assertIn('EXEMPT_APPS="com.alpha"', conf_rep)
+        self.assertNotIn("com.new.app", conf_rep)
+        self.assertIn("APP_FEATURE_EXEMPT_INCLUDE_FGS=1", conf_rep)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
