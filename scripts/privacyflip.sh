@@ -3436,7 +3436,7 @@ cmd_config_menu() {
     _grp="${1:-root}"
     case "$_grp" in
         ''|root)
-            printf '%s\n' "[总开关] Global & Mode,[省电/暂停应用] Battery Saver,[应用豁免] Exemptions,[Wi-Fi] Wi-Fi,[蓝牙] Bluetooth,[移动数据] Mobile Data,[定位] Location,[NFC] NFC,[相机与麦克风] Camera & Mic,[飞行模式] Airplane Mode,[Tasker运行项] Root & LockDelay"
+            printf '%s\n' "★ 总开关 ENABLED: $(_onoff "$ENABLED") (点击立即切换),★ 图形化管理豁免应用 (选App+选保护项),★ 查看当前状态 (Status),★ 运行自检 (Doctor),[总开关] Global & Mode,[省电/暂停应用] Battery Saver,[应用豁免] Exemptions,[Wi-Fi] Wi-Fi,[蓝牙] Bluetooth,[移动数据] Mobile Data,[定位] Location,[NFC] NFC,[相机与麦克风] Camera & Mic,[飞行模式] Airplane Mode,[Tasker运行项] Root & LockDelay"
             ;;
         *Global*)
             printf '%s\n' \
@@ -3537,11 +3537,152 @@ cmd_config_set() {
     echo "SAVED|${_sk}=$(_sanitize_conf_val "$_sv")"
 }
 
-# ---------- Main ----------
-init_cache_dir || true
-load_config
-load_state
+cmd_config_app_list() {
+    _curated="Sleep as Android [com.urbandroid.sleep],Spotify [com.spotify.music],世界迷雾 [com.ollix.fogofworld],Garmin Connect [com.garmin.android.apps.connectmobile],电话 [com.google.android.dialer],Cube ACR [com.catalinagroup.callrecorder],Cube ACR Helper [com.catalinagroup.callrecorder.helper],Pixel Recorder [com.google.android.apps.recorder]"
+    _extra=$(
+        {
+            pm list packages -3 --user 0 2>/dev/null
+            if [ -d /sdcard/Android/data ]; then
+                for _d in /sdcard/Android/data/*; do
+                    [ -d "$_d" ] && printf '%s\n' "${_d##*/}"
+                done
+            fi
+        } | awk '
+            BEGIN {
+                skip["com.urbandroid.sleep"]=1
+                skip["com.spotify.music"]=1
+                skip["com.ollix.fogofworld"]=1
+                skip["com.garmin.android.apps.connectmobile"]=1
+                skip["com.google.android.dialer"]=1
+                skip["com.catalinagroup.callrecorder"]=1
+                skip["com.catalinagroup.callrecorder.helper"]=1
+                skip["com.google.android.apps.recorder"]=1
+                out=""
+            }
+            {
+                sub(/^package:/, "", $0)
+                gsub(/[\r\t ]/, "", $0)
+                p=$0
+                if (p == "" || index(p, ".") == 0 || (p in skip) || (p in seen)) next
+                seen[p]=1
+                out = (out == "") ? (p " [" p "]") : (out "," p " [" p "]")
+            }
+            END { print out }
+        '
+    )
+    if [ -n "$_extra" ]; then
+        echo "${_curated},${_extra}"
+    else
+        echo "$_curated"
+    fi
+}
 
+cmd_config_exempt_list() {
+    if [ -z "$APP_FEATURE_EXEMPTIONS" ]; then
+        echo "(暂无规则),<< 返回"
+    else
+        echo "${APP_FEATURE_EXEMPTIONS},<< 返回"
+    fi
+}
+
+cmd_config_exempt_add() {
+    _app_raw=$(_sanitize_conf_val "${1:-}")
+    _scope_raw=$(_sanitize_conf_val "${2:-}")
+    _feats_raw=$(_sanitize_conf_val "${3:-}")
+    case "$_app_raw" in
+        *\[*\]*)
+            _pkg=$(printf '%s' "$_app_raw" | sed -nE 's/.*\[([^]]+)\].*/\1/p')
+            ;;
+        *)
+            _pkg="$_app_raw"
+            ;;
+    esac
+    _pkg=$(printf '%s' "$_pkg" | tr -d ' \t\r\n')
+    if [ -z "$_pkg" ]; then
+        echo "ERR|empty package" >&2
+        return 2
+    fi
+    case "$_scope_raw" in
+        *fg*) _sc="fg" ;;
+        *) _sc="run" ;;
+    esac
+    _fplus=""
+    _old_ifs="$IFS"
+    set -f
+    IFS=','
+    for _fi in $_feats_raw; do
+        _fi="${_fi#"${_fi%%[![:space:]]*}"}"
+        _tok="${_fi%% *}"
+        _nt=$(_normalize_feature_name "$_tok")
+        [ -z "$_nt" ] && continue
+        case "+${_fplus}+" in
+            *"+${_nt}+"*) continue ;;
+        esac
+        if [ -z "$_fplus" ]; then
+            _fplus="$_nt"
+        else
+            _fplus="${_fplus}+${_nt}"
+        fi
+    done
+    IFS="$_old_ifs"
+    set +f
+    if [ -z "$_fplus" ]; then
+        echo "ERR|no valid features selected" >&2
+        return 2
+    fi
+    _new_rule="${_pkg}@${_sc}:${_fplus}"
+    _new_list=""
+    _old_ifs="$IFS"
+    set -f
+    IFS=','
+    for _ex in $APP_FEATURE_EXEMPTIONS; do
+        _ex="${_ex#"${_ex%%[![:space:]]*}"}"
+        _ex="${_ex%"${_ex##*[![:space:]]}"}"
+        [ -z "$_ex" ] && continue
+        case "$_ex" in
+            "${_pkg}@${_sc}:"*) continue ;;
+        esac
+        if [ -z "$_new_list" ]; then
+            _new_list="$_ex"
+        else
+            _new_list="${_new_list},${_ex}"
+        fi
+    done
+    IFS="$_old_ifs"
+    set +f
+    if [ -z "$_new_list" ]; then
+        _new_list="$_new_rule"
+    else
+        _new_list="${_new_list},${_new_rule}"
+    fi
+    _write_conf_kv "APP_FEATURE_EXEMPTIONS" "$_new_list" || return $?
+    echo "SAVED|$_new_rule"
+}
+
+cmd_config_exempt_del() {
+    _del=$(_sanitize_conf_val "${1:-}")
+    _new_list=""
+    _old_ifs="$IFS"
+    set -f
+    IFS=','
+    for _ex in $APP_FEATURE_EXEMPTIONS; do
+        _ex="${_ex#"${_ex%%[![:space:]]*}"}"
+        _ex="${_ex%"${_ex##*[![:space:]]}"}"
+        [ -z "$_ex" ] && continue
+        [ "$_ex" = "$_del" ] && continue
+        if [ -z "$_new_list" ]; then
+            _new_list="$_ex"
+        else
+            _new_list="${_new_list},${_ex}"
+        fi
+    done
+    IFS="$_old_ifs"
+    set +f
+    _write_conf_kv "APP_FEATURE_EXEMPTIONS" "$_new_list" || return $?
+    echo "DELETED|$_del"
+}
+
+# ---------- Main ----------
 _cmd="${1:-status}"
 [ $# -gt 0 ] && shift
 
@@ -3552,6 +3693,10 @@ case "$_cmd" in
     config-menu) cmd_config_menu "${1:-root}"; exit $? ;;
     config-action) cmd_config_action "${1:-}"; exit $? ;;
     config-set) cmd_config_set "${1:-}" "${2:-}"; exit $? ;;
+    config-app-list) cmd_config_app_list; exit $? ;;
+    config-exempt-list) cmd_config_exempt_list; exit $? ;;
+    config-exempt-add) cmd_config_exempt_add "${1:-}" "${2:-}" "${3:-}"; exit $? ;;
+    config-exempt-del) cmd_config_exempt_del "${1:-}"; exit $? ;;
 esac
 
 init_cache_dir || true

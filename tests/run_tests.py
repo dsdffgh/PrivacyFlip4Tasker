@@ -536,7 +536,7 @@ fi
             self.assertIsNotNone(arg0)
             self.assertEqual(arg0.attrib.get("val"), "1")
 
-        # All Run Shell (123) must live inside PF_RunShell with both Root and Shizuku branches
+        # All Run Shell (123) must live inside PF_RunShell (privileged) or PF_RunLocalShell (UI/config)
         tasks_by_name = {t.findtext("nme"): t for t in tasks}
         run_shell_task = tasks_by_name["PF_RunShell"]
         self.assertEqual(run_shell_task.findtext("rty"), "1")
@@ -551,7 +551,13 @@ fi
         }
         self.assertEqual(modes, {("1", "0"), ("0", "1")})
         self.assertIsNotNone(run_shell_task.find(".//Action[code='126']"))
-        self.assertEqual(len(root.findall(".//Action[code='123']")), 2)
+        local_shell_task = tasks_by_name["PF_RunLocalShell"]
+        self.assertEqual(local_shell_task.findtext("rty"), "1")
+        sh_in_local = local_shell_task.findall(".//Action[code='123']")
+        self.assertEqual(len(sh_in_local), 1)
+        self.assertEqual(sh_in_local[0].find("./Int[@sr='arg2']").attrib.get("val"), "0")
+        self.assertEqual(sh_in_local[0].find("./Int[@sr='arg8']").attrib.get("val"), "0")
+        self.assertEqual(len(root.findall(".//Action[code='123']")), 3)
 
         # PF_ApplyNative must cover all 7 native switch codes with <se>false</se>
         apply_native = tasks_by_name["PF_ApplyNative"]
@@ -1443,6 +1449,86 @@ fi
         self.assertNotIn("svc bluetooth disable", calls2)
         self.assertNotIn("cmd power set-mode 1", calls2)
 
+    def test_31_dynamic_bs_whitelist_and_app_picker_subcommands(self):
+        # 1) Dynamic per-app Battery Saver whitelist (bs_wl):
+        #    Spotify in foreground -> Battery Saver STILL turns ON globally, Spotify is temporarily whitelisted
+        #    and removed on unlock. An app ALREADY in deviceidle whitelist is NOT touched or removed.
+        (self.state_dir / "dumpsys_activity").write_text(
+            "topResumedActivity=ActivityRecord{123 u0 com.spotify.music/.MainActivity t1}\n",
+            encoding="utf-8",
+        )
+        (self.state_dir / "dumpsys_deviceidle_wl").write_text(
+            "user,com.urbandroid.sleep,10342\n",
+            encoding="utf-8",
+        )
+        (self.state_dir / "dumpsys_activity_services").write_text(
+            "  * ServiceRecord{123 u0 com.urbandroid.sleep/.TrackingService c:com.urbandroid.sleep}\n"
+            "    isForeground=true foregroundId=1\n",
+            encoding="utf-8",
+        )
+        self.write_conf(
+            "ACTION_MODE=shell\n"
+            "BATTERY_SAVER_ENABLE_ON_LOCK=1\n"
+            "BATTERY_SAVER_DISABLE_ON_UNLOCK=1\n"
+            "BATTERY_SAVER_EXEMPT_APPS=\"\"\n"
+            "BATTERY_SAVER_ALWAYS_WHITELIST_APPS=\"\"\n"
+            "APP_FEATURE_EXEMPTIONS=\"com.spotify.music@fg:bs_wl,com.urbandroid.sleep@run:bs_wl\"\n"
+            "WIFI_DISABLE_ON_LOCK=0\nBT_DISABLE_ON_LOCK=0\nLOCATION_DISABLE_ON_LOCK=0\nNFC_DISABLE_ON_LOCK=0\nCAMERA_DISABLE_ON_LOCK=0\n"
+        )
+        self.calls_log.unlink(missing_ok=True)
+        rl = self.run_script("lock")
+        self.assertEqual(rl.returncode, 0, rl.stderr)
+        calls = self.read_calls()
+        # Global Battery Saver MUST still turn ON!
+        self.assertIn("cmd power set-mode 1", calls)
+        # Spotify added temporarily; Sleep (already whitelisted) NOT added
+        self.assertIn("cmd deviceidle whitelist +com.spotify.music", calls)
+        self.assertNotIn("cmd deviceidle whitelist +com.urbandroid.sleep", calls)
+        st = self.pf_state_path.read_text(encoding="utf-8")
+        self.assertIn("TEMP_BS_WHITELIST_ADDED=com.spotify.music", st)
+
+        # Unlock MUST remove only Spotify and NOT Sleep
+        self.calls_log.unlink(missing_ok=True)
+        ru = self.run_script("unlock")
+        self.assertEqual(ru.returncode, 0, ru.stderr)
+        ucalls = self.read_calls()
+        self.assertIn("cmd deviceidle whitelist -com.spotify.music", ucalls)
+        self.assertNotIn("cmd deviceidle whitelist -com.urbandroid.sleep", ucalls)
+        st2 = self.pf_state_path.read_text(encoding="utf-8")
+        self.assertIn("TEMP_BS_WHITELIST_ADDED=\n", st2)
+
+        # 2) Friendly root menu & graphical app picker subcommands
+        r_root = self.run_script("config-menu", "root")
+        self.assertIn("总开关 ENABLED:", r_root.stdout)
+        self.assertIn("图形化管理豁免应用", r_root.stdout)
+
+        (self.state_dir / "pm_packages").write_text(
+            "package:com.spotify.music\npackage:com.example.foo\n",
+            encoding="utf-8",
+        )
+        r_apps = self.run_script("config-app-list")
+        self.assertEqual(r_apps.returncode, 0, r_apps.stderr)
+        self.assertIn("Spotify [com.spotify.music]", r_apps.stdout)
+        self.assertIn("com.example.foo [com.example.foo]", r_apps.stdout)
+
+        r_add = self.run_script(
+            "config-exempt-add",
+            "Spotify [com.spotify.music]",
+            "@fg 仅前台生效",
+            "bs_wl 仅对该App豁免省电,bt 不关蓝牙",
+        )
+        self.assertEqual(r_add.returncode, 0, r_add.stderr)
+        self.assertEqual(r_add.stdout.strip(), "SAVED|com.spotify.music@fg:bs_wl+bt")
+
+        r_list = self.run_script("config-exempt-list")
+        self.assertIn("com.spotify.music@fg:bs_wl+bt", r_list.stdout)
+
+        r_del = self.run_script("config-exempt-del", "com.spotify.music@fg:bs_wl+bt")
+        self.assertEqual(r_del.returncode, 0, r_del.stderr)
+        self.assertEqual(r_del.stdout.strip(), "DELETED|com.spotify.music@fg:bs_wl+bt")
+        r_list2 = self.run_script("config-exempt-list")
+        self.assertNotIn("com.spotify.music@fg:bs_wl+bt", r_list2.stdout)
+
     def test_32_locked_screen_fg_fallback_and_bs_location_mode(self):
         # 1) Android 17 locked screen drops mResumedActivity/topResumedActivity,
         #    leaving mFocusedApp / topDisplayFocusedRootTask / mLastPausedActivity.
@@ -1499,9 +1585,6 @@ fi
         self.assertEqual(rl2.returncode, 0, rl2.stderr)
         self.assertIn("cmd deviceidle whitelist +com.ollix.fogofworld", self.read_calls())
 
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
